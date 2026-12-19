@@ -7,7 +7,7 @@ mod history;
 mod playlists;
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -87,18 +87,44 @@ fn shared(value: Option<String>) -> Option<Arc<str>> {
     value.map(Arc::from)
 }
 
+/// One shared allocation per distinct name read while loading tracks.
+///
+/// Artists, albums, genres and release ids repeat across thousands of tracks,
+/// and most comments and subtitles are empty; each distinct text is stored once.
+#[derive(Debug, Default)]
+struct Names(HashSet<Arc<str>>);
+
+impl Names {
+    /// The shared copy of `name`, stored on first sight.
+    fn get(&mut self, name: String) -> Arc<str> {
+        if let Some(known) = self.0.get(name.as_str()) {
+            return Arc::clone(known);
+        }
+        let name: Arc<str> = Arc::from(name);
+        self.0.insert(Arc::clone(&name));
+        name
+    }
+
+    /// The shared copy of an optional `name`.
+    fn get_some(&mut self, name: Option<String>) -> Option<Arc<str>> {
+        name.map(|name| self.get(name))
+    }
+}
+
 /// Reads one track row selected with [`TRACK_COLUMNS`]. Credits are filled in later.
-fn track_from_row(row: &Row<'_>) -> rusqlite::Result<Track> {
+///
+/// Repeating text columns are shared through `names`.
+fn track_from_row(row: &Row<'_>, names: &mut Names) -> rusqlite::Result<Track> {
     Ok(Track {
         id: TrackId(row.get(0)?),
         path: PathBuf::from(row.get::<_, String>(1)?),
         mtime: row.get(2)?,
         size: row.get(3)?,
         title: Arc::from(row.get::<_, String>(4)?),
-        artist: Arc::from(row.get::<_, String>(5)?),
-        album: Arc::from(row.get::<_, String>(6)?),
-        album_artist: Arc::from(row.get::<_, String>(7)?),
-        genre: Arc::from(row.get::<_, String>(8)?),
+        artist: names.get(row.get(5)?),
+        album: names.get(row.get(6)?),
+        album_artist: names.get(row.get(7)?),
+        genre: names.get(row.get(8)?),
         year: row.get(9)?,
         track_no: row.get(10)?,
         disc_no: row.get(11)?,
@@ -112,9 +138,9 @@ fn track_from_row(row: &Row<'_>) -> rusqlite::Result<Track> {
         favorite: row.get(19)?,
         loudness: row.get(20)?,
         peak: row.get(21)?,
-        composer: Arc::from(row.get::<_, String>(22)?),
-        comment: Arc::from(row.get::<_, String>(23)?),
-        disc_subtitle: Arc::from(row.get::<_, String>(24)?),
+        composer: names.get(row.get(22)?),
+        comment: names.get(row.get(23)?),
+        disc_subtitle: names.get(row.get(24)?),
         bpm: row.get(25)?,
         album_gain_db: row.get(26)?,
         album_peak: row.get(27)?,
@@ -128,10 +154,10 @@ fn track_from_row(row: &Row<'_>) -> rusqlite::Result<Track> {
         musicbrainz: MusicBrainz {
             recording: shared(row.get(35)?),
             track: shared(row.get(36)?),
-            release: shared(row.get(37)?),
-            release_group: shared(row.get(38)?),
-            artist: shared(row.get(39)?),
-            album_artist: shared(row.get(40)?),
+            release: names.get_some(row.get(37)?),
+            release_group: names.get_some(row.get(38)?),
+            artist: names.get_some(row.get(39)?),
+            album_artist: names.get_some(row.get(40)?),
         },
         cue_no: row.get(41)?,
         start: millis(row.get(42)?),
@@ -332,16 +358,40 @@ impl Database {
             .query_row("PRAGMA user_version", [], |row| row.get(0))?)
     }
 
+    /// The modification time and size stored for each track's file, by path.
+    ///
+    /// What a scan compares the disk against. Reads three columns rather than
+    /// whole tracks, so a rescan that finds nothing changed never builds a
+    /// second copy of the library.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DatabaseError::Sqlite`] when the query fails.
+    pub fn file_stamps(&self) -> Result<HashMap<PathBuf, (i64, i64)>, DatabaseError> {
+        let stamps = self
+            .connection
+            .prepare("SELECT path, mtime, size FROM tracks")?
+            .query_map([], |row| {
+                Ok((
+                    PathBuf::from(row.get::<_, String>(0)?),
+                    (row.get(1)?, row.get(2)?),
+                ))
+            })?
+            .collect::<Result<_, _>>()?;
+        Ok(stamps)
+    }
+
     /// Every stored track, local and remote, with its split credits and genres.
     ///
     /// # Errors
     ///
     /// Returns [`DatabaseError::Sqlite`] when the query fails.
     pub fn tracks(&self) -> Result<Vec<Track>, DatabaseError> {
+        let mut names = Names::default();
         let mut tracks: Vec<Track> = self
             .connection
             .prepare(&format!("SELECT {TRACK_COLUMNS} FROM tracks"))?
-            .query_map([], track_from_row)?
+            .query_map([], |row| track_from_row(row, &mut names))?
             .collect::<Result<_, _>>()?;
         let index: HashMap<i64, usize> = tracks
             .iter()
@@ -350,15 +400,6 @@ impl Database {
             .collect();
         let mut credits: Vec<[Vec<Arc<str>>; 4]> = vec![Default::default(); tracks.len()];
         let mut genres: Vec<Vec<Arc<str>>> = vec![Vec::new(); tracks.len()];
-        // Names repeat across thousands of tracks; sharing one allocation per name keeps memory flat.
-        let mut names: HashMap<String, Arc<str>> = HashMap::new();
-        let mut intern = |name: String| {
-            Arc::clone(
-                names
-                    .entry(name)
-                    .or_insert_with_key(|name| Arc::from(name.as_str())),
-            )
-        };
         let mut statement = self.connection.prepare(
             "SELECT track_id, role, name FROM track_artists ORDER BY track_id, role, position",
         )?;
@@ -368,7 +409,7 @@ impl Database {
             if let (Some(&slot), Ok(role)) = (index.get(&track), usize::try_from(role))
                 && role < 4
             {
-                credits[slot][role].push(intern(name));
+                credits[slot][role].push(names.get(name));
             }
         }
         let mut statement = self
@@ -378,7 +419,7 @@ impl Database {
         while let Some(row) = rows.next()? {
             let (track, name): (i64, String) = (row.get(0)?, row.get(1)?);
             if let Some(&slot) = index.get(&track) {
-                genres[slot].push(intern(name));
+                genres[slot].push(names.get(name));
             }
         }
         for ((track, [artists, album_artists, composers, performers]), genres) in
@@ -414,7 +455,7 @@ impl Database {
             .query_row(
                 &format!("SELECT {TRACK_COLUMNS} FROM tracks WHERE id = ?1"),
                 [id.0],
-                track_from_row,
+                |row| track_from_row(row, &mut Names::default()),
             )
             .optional()?
         else {

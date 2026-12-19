@@ -413,7 +413,15 @@ impl TagEditor {
                     .ids
                     .first()
                     .and_then(|&id| library.index_of(id))
-                    .and_then(|index| track_cover(&library, index, Quality::Large, window, cx));
+                    .and_then(|index| {
+                        track_cover(
+                            &library,
+                            index,
+                            Quality::fit(COVER_EDGE, window),
+                            window,
+                            cx,
+                        )
+                    });
                 cover_with(image, Icon::Album, COVER_EDGE, RADIUS_COVER, palette)
             }
         };

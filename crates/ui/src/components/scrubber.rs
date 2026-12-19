@@ -3,8 +3,8 @@
 //! A flat seek rail with cover-colored waves over the played portion.
 //!
 //! It is its own view so that only it redraws while a track plays; it reads
-//! the position from the store each frame and asks for the next frame only
-//! while the position advances.
+//! the position from the store each frame and, while the position advances,
+//! wakes again on the shared [`crate::beat`].
 
 // Rust guideline compliant 2026-10-09
 
@@ -15,7 +15,7 @@ use std::{
 
 use gpui::{
     Context, Entity, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Pixels,
-    Point, Render, SharedString, Styled as _, Window, div, prelude::FluentBuilder as _, px,
+    Point, Render, SharedString, Styled as _, Task, Window, div, prelude::FluentBuilder as _, px,
     relative,
 };
 
@@ -76,10 +76,12 @@ pub struct Scrubber {
     drag: Option<f32>,
     /// A seek the engine has not reached yet; the knob shows it meanwhile.
     pending: Option<Pending>,
-    /// Last audio-buffer position and smooth 120fps estimate.
+    /// Last audio-buffer position and smooth estimate between reports.
     raw_position: Duration,
     smooth_position: Duration,
     last_sample: Option<Instant>,
+    /// Wakes the bar on the next beat while the position advances.
+    ticker: Option<Task<()>>,
 }
 
 /// A seek in flight: where it goes, on which track, and when it was asked for.
@@ -145,6 +147,7 @@ impl Scrubber {
             raw_position: Duration::ZERO,
             smooth_position: Duration::ZERO,
             last_sample: None,
+            ticker: None,
         }
     }
 
@@ -244,7 +247,21 @@ impl Render for Scrubber {
         let palette = palette(cx);
         let live = self.store.read(cx).live();
         if live.playing {
-            window.request_animation_frame();
+            // Every display frame would redraw the window at the display's
+            // rate for a knob that moves a fraction of a pixel per frame.
+            if self.ticker.is_none() {
+                self.ticker = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(crate::beat::until_next())
+                        .await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.ticker = None;
+                        cx.notify();
+                    });
+                }));
+            }
+        } else {
+            self.ticker = None;
         }
         let length = live.duration;
         let format = {

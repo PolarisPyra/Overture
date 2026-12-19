@@ -1124,7 +1124,7 @@ impl AlbumsView {
             .id("album-dock-cover")
             .size_full()
             .child(cover_with(
-                album_cover(&library, id.0, Quality::Large, window, cx),
+                album_cover(&library, id.0, Quality::fit(spec.art, window), window, cx),
                 Icon::Album,
                 spec.art,
                 RADIUS_COVER,

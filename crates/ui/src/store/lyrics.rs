@@ -25,8 +25,11 @@ use overture_system::settings::LyricsSettings;
 
 use super::Store;
 
-/// Tracks whose lyrics are kept before the cache starts over.
-const CACHE_LIMIT: usize = 512;
+/// Tracks whose lyrics are kept in memory before the cache starts over.
+///
+/// LRCLIB answers also live on disk, so a dropped entry costs a file read,
+/// not a network lookup; a few dozen covers the queue around the playing track.
+const CACHE_LIMIT: usize = 48;
 /// How long lyrics found on LRCLIB are kept on disk.
 const FOUND_TTL: Duration = Duration::from_secs(180 * 24 * 60 * 60);
 /// How long a track LRCLIB had nothing for is not asked about again.

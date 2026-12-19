@@ -206,7 +206,8 @@ impl PlaylistsView {
                         .first()
                         .and_then(|t| library.index_of(*t))
                 });
-            let art = track.and_then(|i| track_cover(&library, i, Quality::Thumb, window, cx));
+            let art =
+                track.and_then(|i| track_cover(&library, i, Quality::fit(40., window), window, cx));
             let store = self.store.clone();
             let router = self.router.clone();
             let lib = Arc::clone(&library);
@@ -573,7 +574,7 @@ impl PlaylistsView {
             let image = a
                 .albums
                 .first()
-                .and_then(|id| album_cover(&lib, id.0, Quality::Thumb, window, cx));
+                .and_then(|id| album_cover(&lib, id.0, Quality::fit(40., window), window, cx));
             let sub = if n == 0 {
                 songs(a.track_count)
             } else {

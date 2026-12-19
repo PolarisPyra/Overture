@@ -5740,6 +5740,7 @@ dependencies = [
  "getrandom 0.3.4",
  "image",
  "keyring",
+ "libc",
  "mpris-server",
  "overture-playback",
  "self-replace",
@@ -5768,6 +5769,7 @@ dependencies = [
  "overture-online",
  "overture-playback",
  "overture-system",
+ "smol",
  "trash",
 ]
 

@@ -22,8 +22,9 @@ const PAD: f32 = 4.0;
 const GAP: f32 = 8.0;
 /// Most discs that lie side by side.
 ///
-/// An album with more fans them out like a stack, each tucked under the next,
-/// so the tray never outgrows the column it sits in.
+/// An album with more draws them closer, and once even touching discs would
+/// not fit, fans them out like a stack, each tucked under the next, so the
+/// tray never outgrows the column it sits in.
 const SIDE_BY_SIDE: f32 = 6.0;
 /// Least of a tucked disc that shows, so each can still be told apart and clicked.
 const PEEK: f32 = 6.0;
@@ -413,7 +414,10 @@ mod tests {
         }
         for count in 7..=24_u8 {
             let step = step(usize::from(count), DISC);
-            assert!(step < DISC, "{count} discs overlap");
+            assert!(step < DISC + GAP, "{count} discs draw closer");
+            if DISC * f32::from(count) > spread(DISC) {
+                assert!(step < DISC, "{count} discs overlap");
+            }
             assert!(step >= PEEK, "each still shows");
             let width = DISC + step * f32::from(count - 1);
             assert!(width <= spread(DISC), "{count} discs take {width}");

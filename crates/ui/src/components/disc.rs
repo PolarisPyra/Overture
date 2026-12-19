@@ -2,6 +2,7 @@
 //!
 //! GPUI cannot rotate an image when it paints it, so the cover is rotated ahead
 //! of time into [`FRAMES`] copies and the disc shows the copy nearest its angle.
+//! A disc at rest keeps only the one copy it shows.
 
 // Rust guideline compliant 2026-10-09
 
@@ -24,11 +25,12 @@ use crate::{
 
 /// Rotated copies of the cover in one turn.
 ///
-/// One copy for every frame a 120 Hz display draws during a [`TURN`], so the
-/// disc moves on each frame instead of holding a copy for several. The copies
-/// of a 2x disc take about 45 MiB. A multiple of four, as each quarter turn is
-/// the one before turned by a right angle.
-const FRAMES: usize = 480;
+/// One per [`crate::beat::BEAT`] over a [`TURN`], three degrees apart: a small
+/// disc turning this slowly looks smooth at that rate, and the copies of a 2x
+/// disc take about 11 MiB, where one for every frame of a 120 Hz display took
+/// 45 MiB and redrew the window four times as often. A multiple of four, as
+/// each quarter turn is the one before turned by a right angle.
+const FRAMES: usize = 120;
 /// Time the disc takes to turn once.
 const TURN: Duration = Duration::from_secs(4);
 /// Bytes in a pixel of a cover.
@@ -46,27 +48,37 @@ pub struct Disc {
     /// Diameter in physical pixels, the size new copies are made at.
     pixels: u32,
     playing: bool,
-    /// The cover turned through one revolution, or empty before any is made.
+    /// The cover turned through one revolution, the one copy a disc at rest
+    /// shows, or empty before any is made.
     ///
     /// These stay on the disc while copies of a newer cover are made, so the
     /// spin carries on through a track change or a sharper cover arriving.
     frames: Vec<Arc<RenderImage>>,
-    /// The cover and size `frames` were made from.
+    /// The cover, size and angle `frames` were made for.
     frames_of: Option<Copies>,
     /// The cover and size of the copies being made.
     making: Option<Copies>,
     /// Copies of an earlier cover, to remove from the sprite atlas.
     stale: Vec<Arc<RenderImage>>,
     rotating: Option<Task<()>>,
+    /// Wakes the disc to show the next copy while it spins.
+    ticker: Option<Task<()>>,
     /// How far the disc has turned, as a share of one revolution.
     turns: f32,
     /// When `turns` was last advanced, while the disc spins.
     tick: Option<Instant>,
 }
 
-/// Which cover a set of rotated copies shows, and at what diameter in physical pixels.
+/// Which cover a set of rotated copies shows, at what size, and whether it is a whole turn.
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Copies(ImageId, u32);
+struct Copies {
+    image: ImageId,
+    /// Diameter in physical pixels.
+    pixels: u32,
+    /// The copy a disc at rest shows, as an index into a whole turn, or `None`
+    /// for all [`FRAMES`] copies of a spinning disc.
+    still: Option<usize>,
+}
 
 impl std::fmt::Debug for Disc {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -82,8 +94,9 @@ impl Disc {
     /// Sets what the disc shows: `cover` at `edge` logical pixels, spinning while `playing`.
     ///
     /// `scale` is the window's scale factor. A pause keeps the disc at the angle
-    /// it reached. While `cover` is `None`, as it is while a track's cover
-    /// loads, the disc keeps showing and turning the last cover it had.
+    /// it reached, and lets go of every copy but the one at that angle. While
+    /// `cover` is `None`, as it is while a track's cover loads, the disc keeps
+    /// showing and turning the last cover it had.
     pub fn set(
         &mut self,
         cover: Option<Arc<RenderImage>>,
@@ -104,15 +117,47 @@ impl Disc {
             cx.notify();
         }
         self.pixels = pixels;
+        let still = (!playing || cx.reduce_motion()).then(|| self.index());
         let Some(image) = cover else {
+            if let Some(at) = still
+                && let Some(made) = self.frames_of
+                && made.still.is_none()
+            {
+                self.keep_still(at, made.image);
+                cx.notify();
+            }
             return;
         };
-        let copies = Copies(image.id, pixels);
+        let copies = Copies {
+            image: image.id,
+            pixels,
+            still,
+        };
         if self.cover.as_ref().is_none_or(|shown| shown.id != image.id) {
             self.cover = Some(Arc::clone(&image));
             cx.notify();
         }
-        if self.frames_of == Some(copies) || self.making == Some(copies) {
+        if self.frames_of == Some(copies) {
+            // Copies made for an earlier wish would replace the right ones.
+            self.making = None;
+            self.rotating = None;
+            return;
+        }
+        if self.making == Some(copies) {
+            return;
+        }
+        // A whole turn of this cover already holds the copy a stopped disc needs.
+        if let Some(at) = still
+            && self.frames_of
+                == Some(Copies {
+                    still: None,
+                    ..copies
+                })
+        {
+            self.keep_still(at, image.id);
+            self.making = None;
+            self.rotating = None;
+            cx.notify();
             return;
         }
         self.making = Some(copies);
@@ -122,7 +167,12 @@ impl Disc {
             Some(cx.spawn(async move |this, cx| {
                 let frames = cx
                     .background_executor()
-                    .spawn(async move { rotations(&source, side, pixels) })
+                    .spawn(async move {
+                        match still {
+                            Some(at) => rotation(&source, side, pixels, at).into_iter().collect(),
+                            None => rotations(&source, side, pixels),
+                        }
+                    })
                     .await;
                 let _ = this.update(cx, |this, cx| {
                     // A newer cover may have been asked for while these were made.
@@ -146,6 +196,36 @@ impl Disc {
         }
     }
 
+    /// The copy of a whole turn nearest the disc's angle.
+    fn index(&self) -> usize {
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            clippy::cast_precision_loss,
+            reason = "turns is in 0..1, so the product is in 0..=FRAMES"
+        )]
+        let index = (self.turns * FRAMES as f32) as usize;
+        index % FRAMES
+    }
+
+    /// Cuts a whole turn of `image` down to copy `at`, moving the rest to `stale`.
+    fn keep_still(&mut self, at: usize, image: ImageId) {
+        let Some(kept) = self.frames.get(at).cloned() else {
+            return;
+        };
+        self.stale.extend(
+            self.frames
+                .drain(..)
+                .filter(|copy| !Arc::ptr_eq(copy, &kept)),
+        );
+        self.frames.push(kept);
+        self.frames_of = Some(Copies {
+            image,
+            pixels: self.frames_of.map_or(self.pixels, |made| made.pixels),
+            still: Some(at),
+        });
+    }
+
     /// Empties the disc and lets go of its rotated copies.
     ///
     /// For when nothing is loaded, or the player bar shows a flat cover instead.
@@ -159,6 +239,7 @@ impl Disc {
         self.frames_of = None;
         self.making = None;
         self.rotating = None;
+        self.ticker = None;
         self.playing = false;
         self.turns = 0.;
         self.tick = None;
@@ -171,31 +252,39 @@ impl Render for Disc {
         for image in self.stale.drain(..) {
             let _ = window.drop_image(image);
         }
-        // Until the first copies exist the upright cover shows, so the angle
-        // waits at zero; the spin then starts from where the cover already is.
-        if self.playing && !self.frames.is_empty() && !cx.reduce_motion() {
+        // Until a whole turn exists the upright cover or the still copy shows,
+        // so the angle waits; the spin then starts from where the disc already is.
+        let whole_turn = self.frames_of.is_some_and(|made| made.still.is_none());
+        if self.playing && whole_turn && !cx.reduce_motion() {
             let now = Instant::now();
             if let Some(tick) = self.tick {
                 let turned = now.duration_since(tick).as_secs_f32() / TURN.as_secs_f32();
                 self.turns = (self.turns + turned).fract();
             }
             self.tick = Some(now);
-            window.request_animation_frame();
+            // Redraws only as often as the copy shown changes, not every display
+            // frame, and on the shared beat so other animations land in the same frame.
+            if self.ticker.is_none() {
+                self.ticker = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(crate::beat::until_next())
+                        .await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.ticker = None;
+                        cx.notify();
+                    });
+                }));
+            }
         } else {
             self.tick = None;
+            self.ticker = None;
         }
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            clippy::cast_precision_loss,
-            reason = "turns is in 0..1, so the product is in 0..=FRAMES"
-        )]
-        let index = (self.turns * FRAMES as f32) as usize;
-        let image = self
-            .frames
-            .get(index % FRAMES.max(1))
-            .or(self.cover.as_ref())
-            .cloned();
+        let shown = if whole_turn {
+            self.frames.get(self.index())
+        } else {
+            self.frames.first()
+        };
+        let image = shown.or(self.cover.as_ref()).cloned();
         let palette = palette(cx);
         disc(image, self.edge, &palette).into_any_element()
     }
@@ -212,7 +301,7 @@ impl Render for Disc {
 /// which moves pixels without blending them.
 fn rotations(source: &[u8], side: u32, pixels: u32) -> Vec<Arc<RenderImage>> {
     let (from, to) = (side as usize, pixels as usize);
-    if from == 0 || to == 0 || source.len() != from * from * CHANNELS {
+    if !fits(source, from, to) {
         return Vec::new();
     }
     let quarter = FRAMES / 4;
@@ -240,11 +329,30 @@ fn rotations(source: &[u8], side: u32, pixels: u32) -> Vec<Arc<RenderImage>> {
         all.extend(next);
     }
     all.into_iter()
-        .filter_map(|bytes| {
-            let turned = RgbaImage::from_raw(pixels, pixels, bytes)?;
-            Some(Arc::new(RenderImage::new([Frame::new(turned)])))
-        })
+        .filter_map(|bytes| image_of(bytes, pixels))
         .collect()
+}
+
+/// Copy `at` of the turn [`rotations`] makes, alone, for a disc at rest.
+///
+/// Returns `None` when `source` is not a `side` by `side` image.
+fn rotation(source: &[u8], side: u32, pixels: u32, at: usize) -> Option<Arc<RenderImage>> {
+    let (from, to) = (side as usize, pixels as usize);
+    if !fits(source, from, to) {
+        return None;
+    }
+    image_of(turn(source, from, to, at % FRAMES), pixels)
+}
+
+/// Whether `source` is a `from` by `from` cover that can be turned into `to`-wide copies.
+fn fits(source: &[u8], from: usize, to: usize) -> bool {
+    from != 0 && to != 0 && source.len() == from * from * CHANNELS
+}
+
+/// The `pixels`-wide square copy `bytes` as an image GPUI can paint.
+fn image_of(bytes: Vec<u8>, pixels: u32) -> Option<Arc<RenderImage>> {
+    let turned = RgbaImage::from_raw(pixels, pixels, bytes)?;
+    Some(Arc::new(RenderImage::new([Frame::new(turned)])))
 }
 
 /// The square `to`-wide image `copy` turned a quarter turn clockwise.
@@ -436,5 +544,16 @@ mod tests {
     fn rotations_reject_a_cover_of_the_wrong_size() {
         assert!(rotations(&[0; 7], 2, 2).is_empty());
         assert!(rotations(&[], 0, 2).is_empty());
+        assert!(rotation(&[0; 7], 2, 2, 0).is_none());
+    }
+
+    #[test]
+    fn a_still_copy_matches_its_place_in_the_turn() {
+        let source: Vec<u8> = (0..4 * 4 * CHANNELS)
+            .map(|byte| u8::try_from(byte * 7 % 251).expect("below 251"))
+            .collect();
+        let frames = rotations(&source, 4, 4);
+        let still = rotation(&source, 4, 4, 7).expect("the cover fits");
+        assert_eq!(still.as_bytes(0), frames[7].as_bytes(0));
     }
 }

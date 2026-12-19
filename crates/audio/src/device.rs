@@ -430,7 +430,9 @@ pub(crate) fn plan(
 /// An open output stream and the ring that feeds it.
 pub(crate) struct Output {
     /// Kept alive for as long as audio should play.
-    _stream: Stream,
+    stream: Stream,
+    /// Whether `stream` is paused by [`Output::halt`].
+    halted: bool,
     pub(crate) format: DeviceFormat,
     pub(crate) producer: rtrb::Producer<f32>,
     pub(crate) plan: StreamPlan,
@@ -458,6 +460,38 @@ impl Output {
         request: &FormatRequest,
     ) -> Option<StreamPlan> {
         plan(&self.capabilities, settings, request, self.exclusive)
+    }
+
+    /// Stops the device pulling audio during a long pause; returns whether it stopped.
+    ///
+    /// A running stream wakes its own thread and the sound server every period
+    /// to play silence, and keeps the sound card from suspending. Devices that
+    /// cannot pause keep running and playing silence, as they did before.
+    pub(crate) fn halt(&mut self) -> bool {
+        if !self.halted {
+            self.halted = self.stream.pause().is_ok();
+        }
+        self.halted
+    }
+
+    /// Whether the stream is stopped by [`Output::halt`].
+    pub(crate) fn is_halted(&self) -> bool {
+        self.halted
+    }
+
+    /// Starts a stream stopped by [`Output::halt`] again.
+    ///
+    /// # Errors
+    ///
+    /// Returns the backend's error when the device cannot restart, as when it is gone.
+    pub(crate) fn resume(&mut self) -> Result<(), AudioError> {
+        if !self.halted {
+            return Ok(());
+        }
+        self.halted = false;
+        self.stream
+            .play()
+            .map_err(|error| AudioError::Device(error.to_string()))
     }
 }
 
@@ -606,7 +640,8 @@ fn open_device(
             _ => 32,
         };
         return Ok(Output {
-            _stream: stream,
+            stream,
+            halted: false,
             format,
             producer,
             plan,

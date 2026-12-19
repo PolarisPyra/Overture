@@ -11,6 +11,7 @@
 //! - [`MediaControls`] exposes playback to the desktop (MPRIS on Linux) and
 //!   puts an icon in the system tray whose menu raises or quits Overture.
 //! - [`updates`] checks GitHub for a newer release and installs it.
+//! - [`memory`] keeps the heap from holding memory the app has already freed.
 //! - The functions re-exported from `paths` locate config, data and cache folders.
 
 // Rust guideline compliant 2026-10-09
@@ -23,6 +24,7 @@ mod hotkeys;
 pub mod instance;
 pub mod keymap;
 mod media;
+pub mod memory;
 mod paths;
 pub mod profiles;
 mod random;

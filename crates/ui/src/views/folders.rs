@@ -386,7 +386,15 @@ fn folder_row(
 ) -> AnyElement {
     let first_track = first_track_in_folder(node);
     let thumb = cover_with(
-        first_track.and_then(|track| track_cover(library, track, Quality::Thumb, window, cx)),
+        first_track.and_then(|track| {
+            track_cover(
+                library,
+                track,
+                Quality::fit(FOLDER_THUMB, window),
+                window,
+                cx,
+            )
+        }),
         Icon::Folder,
         FOLDER_THUMB,
         RADIUS_THUMB,

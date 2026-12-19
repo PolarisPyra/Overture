@@ -192,8 +192,16 @@ impl std::fmt::Debug for HealthView {
 impl HealthView {
     /// Creates the page following the shared store and router.
     pub fn new(store: Entity<Store>, router: Entity<Router>, cx: &mut Context<Self>) -> Self {
-        cx.observe(&store, |_, _, cx| cx.notify()).detach();
-        cx.observe(&router, |_, _, cx| cx.notify()).detach();
+        cx.observe(&store, |view, _, cx| {
+            view.release_if_hidden(cx);
+            cx.notify();
+        })
+        .detach();
+        cx.observe(&router, |view, _, cx| {
+            view.release_if_hidden(cx);
+            cx.notify();
+        })
+        .detach();
         Self {
             store,
             router,
@@ -230,6 +238,25 @@ impl HealthView {
             });
         }));
         cx.notify();
+    }
+
+    /// Lets go of an out-of-date check while the page is hidden.
+    ///
+    /// A check keeps the library it looked at. Once the store changes, that
+    /// is a second whole library in memory, and it would stay until the page
+    /// is next opened, which checks again anyway.
+    fn release_if_hidden(&mut self, cx: &mut Context<Self>) {
+        if self.router.read(cx).route == Route::Health {
+            return;
+        }
+        let revision = self.store.read(cx).revision;
+        if self
+            .checked
+            .as_ref()
+            .is_some_and(|checked| checked.revision != revision)
+        {
+            self.checked = None;
+        }
     }
 
     /// Starts a check when the page is showing and the library changed since the last one.

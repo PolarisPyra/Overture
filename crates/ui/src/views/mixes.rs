@@ -44,7 +44,7 @@ pub fn mosaic(
     if albums.len() < 4 {
         let image = albums
             .first()
-            .and_then(|&album| album_cover(library, album, quality(edge), window, cx));
+            .and_then(|&album| album_cover(library, album, Quality::fit(edge, window), window, cx));
         return cover_with(image, placeholder, edge, radius, palette);
     }
     let half = edge / 2.0;
@@ -52,7 +52,7 @@ pub fn mosaic(
         .iter()
         .enumerate()
         .map(|(quadrant, &album)| {
-            let image = album_cover(library, album, quality(half), window, cx);
+            let image = album_cover(library, album, Quality::fit(half, window), window, cx);
             cover_quadrant(image, half, quadrant, radius, palette)
         })
         .collect();
@@ -65,15 +65,6 @@ pub fn mosaic(
         .rounded(px(radius))
         .children(tiles)
         .into_any_element()
-}
-
-/// The cover quality for a tile of `edge` logical pixels.
-fn quality(edge: f32) -> Quality {
-    if edge <= 48.0 {
-        Quality::Thumb
-    } else {
-        Quality::Card
-    }
 }
 
 /// Up to `limit` different albums of `tracks`, in order of first appearance.

@@ -2,8 +2,10 @@
 
 pub mod app;
 pub mod assets;
+pub mod beat;
 pub mod components;
 pub mod covers;
+pub mod gpu;
 pub mod layout;
 pub mod nav;
 pub mod shortcuts;

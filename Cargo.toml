@@ -78,6 +78,8 @@ httpdate = "1"
 pavao = "0.3"
 tiny_http = "0.12"
 # system crate
+# glibc allocator tuning (mallopt, malloc_trim) on Linux.
+libc = "0.2"
 # OS credential stores (Secret Service, Keychain, Credential Manager) for provider secrets.
 keyring = { version = "3.6", default-features = false }
 # Settings backups are single zip archives; only deflate is needed.

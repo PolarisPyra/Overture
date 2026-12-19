@@ -618,10 +618,13 @@ impl Coverflow {
     }
 
     /// Starts decoding covers around the middle once per album and library.
+    ///
+    /// The middle cover decodes at `quality` and the rest at `side_quality`.
     fn preload_around(
         &mut self,
         side: usize,
         quality: Quality,
+        side_quality: Quality,
         library: &Library,
         revision: u64,
         cx: &mut Context<Self>,
@@ -630,11 +633,17 @@ impl Coverflow {
             return;
         }
         self.preloaded = Some((self.current, revision, quality));
-        let reach = side + PRELOAD_AHEAD;
+        // Covers preloaded past what stays decoded off screen would be evicted unseen.
+        let reach = side + PRELOAD_AHEAD.min(side_quality.kept() / 2);
         let from = self.current.saturating_sub(reach);
         let to = (self.current + reach).min(library.albums.len().saturating_sub(1));
         for album in from..=to {
-            preload(library, album, quality, cx);
+            let sharpness = if album == self.current {
+                quality
+            } else {
+                side_quality
+            };
+            preload(library, album, sharpness, cx);
         }
     }
 
@@ -799,7 +808,10 @@ impl Render for Coverflow {
             return div().into_any_element();
         }
         let quality = Quality::for_physical_edge(geometry.size * window.scale_factor());
-        self.preload_around(geometry.side, quality, &library, revision, cx);
+        // Covers off center are drawn at most NEAR of the center's size, so they
+        // decode at that size: about 40% of the pixels of a center cover each.
+        let side_quality = Quality::for_physical_edge(geometry.size * NEAR * window.scale_factor());
+        self.preload_around(geometry.side, quality, side_quality, &library, revision, cx);
 
         let center = geometry.width / 2.0;
         let opened = self.open.value * geometry.shift;
@@ -846,7 +858,12 @@ impl Render for Coverflow {
             let bend = smooth(distance);
             let beyond = smooth((distance - 1.0).clamp(0.0, 1.0));
             let shade = SHADE * (0.6 * bend + 0.4 * beyond);
-            let image = album_cover(&library, index, quality, window, cx);
+            let sharpness = if index == self.current {
+                quality
+            } else {
+                side_quality
+            };
+            let image = album_cover(&library, index, sharpness, window, cx);
             let radius = RADIUS * scale;
             let store = self.store.clone();
             let router = self.router.clone();

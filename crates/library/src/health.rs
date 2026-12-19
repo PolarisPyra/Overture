@@ -98,21 +98,24 @@ pub fn check(library: &Library) -> HealthReport {
     let local: Vec<usize> = (0..library.tracks.len())
         .filter(|&index| !library.tracks[index].is_remote())
         .collect();
-    let missing: Vec<usize> = local
-        .par_iter()
-        .copied()
-        .filter(|&index| !library.tracks[index].path.exists())
-        .collect();
-    let no_cover: Vec<AlbumId> = (0..library.albums.len())
-        .into_par_iter()
-        .filter(|&album| {
-            library.albums[album].tracks.first().is_some_and(|&first| {
-                let track = &library.tracks[first];
-                !track.is_remote() && track.path.exists() && !has_cover(&track.path)
+    let (missing, no_cover): (Vec<usize>, Vec<AlbumId>) = crate::scanner::on_passing_pool(|| {
+        let missing = local
+            .par_iter()
+            .copied()
+            .filter(|&index| !library.tracks[index].path.exists())
+            .collect();
+        let no_cover = (0..library.albums.len())
+            .into_par_iter()
+            .filter(|&album| {
+                library.albums[album].tracks.first().is_some_and(|&first| {
+                    let track = &library.tracks[first];
+                    !track.is_remote() && track.path.exists() && !has_cover(&track.path)
+                })
             })
-        })
-        .map(AlbumId)
-        .collect();
+            .map(AlbumId)
+            .collect();
+        (missing, no_cover)
+    });
     let incomplete = local
         .iter()
         .map(|&index| &library.tracks[index])

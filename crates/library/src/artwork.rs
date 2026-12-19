@@ -4,7 +4,7 @@
 
 use std::{fs, path::Path};
 
-use image::{DynamicImage, imageops::FilterType};
+use image::{DynamicImage, RgbaImage, imageops};
 use lofty::{file::TaggedFileExt, picture::PictureType};
 
 /// File names checked next to the audio, in order, when it has no embedded art.
@@ -88,23 +88,46 @@ pub fn load_cover(path: &Path, size: u32) -> Option<Cover> {
     limits.max_image_height = Some(MAX_SOURCE_EDGE);
     reader.limits(limits);
     let decoded = reader.decode().ok()?;
-    let side = decoded.width().min(decoded.height());
-    let square = decoded.crop_imm(
-        (decoded.width() - side) / 2,
-        (decoded.height() - side) / 2,
-        side,
-        side,
-    );
-    let scaled = if side > size {
-        // Triangle is visibly as sharp as Lanczos at cover sizes and several times faster.
-        square.resize_exact(size, size, FilterType::Triangle)
-    } else {
-        square
-    };
-    let size = scaled.width();
-    let mut bgra = DynamicImage::ImageRgba8(scaled.into_rgba8()).into_bytes();
+    let square = square_rgba(&decoded, size);
+    drop(decoded);
+    let size = square.width();
+    let mut bgra = square.into_raw();
     for pixel in bgra.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
     Some(Cover { size, bgra })
+}
+
+/// The centered square of `image`, shrunk to at most `size` pixels wide, as RGBA.
+///
+/// Reads the decoded pixels in place: no cropped copy, no floating-point
+/// resampling buffer and no full-size RGBA conversion, each of which held
+/// another 25 MB or so for a 3000 px cover. Only the small result is
+/// converted. Area averaging weighs every source pixel, so a large cover
+/// shrinks without the aliasing a triangle filter shows at large ratios.
+fn square_rgba(image: &DynamicImage, size: u32) -> RgbaImage {
+    let side = image.width().min(image.height());
+    let (x, y) = ((image.width() - side) / 2, (image.height() - side) / 2);
+    let edge = size.min(side);
+    // `thumbnail` is generic over a pixel bound `image` keeps private, so
+    // each pixel type is spelled out rather than named in a generic helper.
+    macro_rules! shrunk {
+        ($pixels:expr) => {{
+            let square = imageops::crop_imm($pixels, x, y, side, side);
+            if edge == side {
+                square.to_image()
+            } else {
+                imageops::thumbnail(&*square, edge, edge)
+            }
+        }};
+    }
+    match image {
+        DynamicImage::ImageRgb8(pixels) => DynamicImage::ImageRgb8(shrunk!(pixels)).into_rgba8(),
+        DynamicImage::ImageRgba8(pixels) => shrunk!(pixels),
+        DynamicImage::ImageLuma8(pixels) => DynamicImage::ImageLuma8(shrunk!(pixels)).into_rgba8(),
+        other => {
+            let rgba = other.to_rgba8();
+            shrunk!(&rgba)
+        }
+    }
 }

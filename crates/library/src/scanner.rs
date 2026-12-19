@@ -125,23 +125,33 @@ pub fn scan_with(
         seen.insert(path);
     }
     progress.total.store(changed.len(), Ordering::Relaxed);
-    let tracks = changed
-        .par_iter()
-        .flat_map_iter(|(path, mtime, size)| {
-            let whole = tags::read(path, *mtime, *size, now, options);
-            progress.done.fetch_add(1, Ordering::Relaxed);
-            let Some(whole) = whole else {
-                return Vec::new();
-            };
-            let segments = covers.get(path).map(|cover| {
-                cue::split_tracks(&cover.sheet, cover.file, &whole, &options.separators)
-            });
-            match segments {
-                Some(segments) if !segments.is_empty() => segments,
-                _ => vec![whole],
-            }
-        })
-        .collect();
+    if changed.is_empty() {
+        let gone = known
+            .keys()
+            .filter(|path| path.starts_with(root) && !seen.contains(*path))
+            .cloned()
+            .collect();
+        return (Vec::new(), gone);
+    }
+    let tracks = on_passing_pool(|| {
+        changed
+            .par_iter()
+            .flat_map_iter(|(path, mtime, size)| {
+                let whole = tags::read(path, *mtime, *size, now, options);
+                progress.done.fetch_add(1, Ordering::Relaxed);
+                let Some(whole) = whole else {
+                    return Vec::new();
+                };
+                let segments = covers.get(path).map(|cover| {
+                    cue::split_tracks(&cover.sheet, cover.file, &whole, &options.separators)
+                });
+                match segments {
+                    Some(segments) if !segments.is_empty() => segments,
+                    _ => vec![whole],
+                }
+            })
+            .collect()
+    });
     let gone = known
         .keys()
         .filter(|path| path.starts_with(root) && !seen.contains(*path))
@@ -158,15 +168,33 @@ pub fn scan_with(
 #[must_use]
 pub fn reread(paths: &[PathBuf], options: &ScanOptions) -> Vec<Track> {
     let now = seconds(SystemTime::now());
-    paths
-        .par_iter()
-        .filter_map(|path| {
-            let metadata = std::fs::metadata(path).ok()?;
-            let mtime = metadata.modified().map_or(0, seconds);
-            let size = i64::try_from(metadata.len()).unwrap_or(i64::MAX);
-            tags::read(path, mtime, size, now, options)
-        })
-        .collect()
+    let read = |path: &PathBuf| {
+        let metadata = std::fs::metadata(path).ok()?;
+        let mtime = metadata.modified().map_or(0, seconds);
+        let size = i64::try_from(metadata.len()).unwrap_or(i64::MAX);
+        tags::read(path, mtime, size, now, options)
+    };
+    if paths.len() <= 1 {
+        return paths.iter().filter_map(read).collect();
+    }
+    on_passing_pool(|| paths.par_iter().filter_map(read).collect())
+}
+
+/// Runs `work` on a thread pool that lives only as long as `work` does.
+///
+/// Rayon's global pool, once anything touches it, keeps a thread per core
+/// alive for the rest of the process. Scans and health checks are rare, so
+/// their threads should go when the work is done: the pool is dropped on
+/// return and its threads exit. When the pool cannot be built, as when the
+/// process is out of threads, `work` runs on rayon's global pool instead.
+pub(crate) fn on_passing_pool<R: Send>(work: impl FnOnce() -> R + Send) -> R {
+    match rayon::ThreadPoolBuilder::new()
+        .thread_name(|index| format!("overture-scan-{index}"))
+        .build()
+    {
+        Ok(pool) => pool.install(work),
+        Err(_) => work(),
+    }
 }
 
 /// Seconds since the epoch of `time`.

@@ -15,7 +15,7 @@ use std::{
         mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use crate::{
@@ -35,6 +35,26 @@ use crate::{
 /// Commands wake it immediately, so this only paces refilling: 5 ms is half
 /// a device period, so the ring never runs low between checks.
 const IDLE_WAIT: Duration = Duration::from_millis(5);
+
+/// How long the decoder sleeps while a track plays and the ring is full.
+///
+/// The ring holds [`crate::buffer::RING_MS`] of audio, so waking every 40 ms
+/// keeps it more than nine tenths full, at an eighth of the wakeups of
+/// [`IDLE_WAIT`]. Commands still wake the decoder at once.
+const REFILL_WAIT: Duration = Duration::from_millis(40);
+
+/// How long the decoder sleeps while nothing plays and the stream still runs.
+///
+/// Only paces noticing that a pause has lasted [`HALT_AFTER`] and reacting to
+/// a lost device; commands wake the decoder at once.
+const RESTING_WAIT: Duration = Duration::from_millis(250);
+
+/// How long a pause lasts before the device stream itself is paused.
+///
+/// Well past the fade the output callback plays into a pause, so the stream
+/// stops on silence. Short pauses keep the stream running, so resuming one
+/// costs no device restart.
+const HALT_AFTER: Duration = Duration::from_secs(1);
 
 /// How long a gain change on a playing track takes to settle, so it fades instead of jumping.
 const GAIN_RAMP: Duration = Duration::from_millis(400);
@@ -175,6 +195,8 @@ enum Command {
     SetTransition(Transition),
     SetOutput(OutputConfig),
     SetFfmpeg(Option<Ffmpeg>),
+    /// Look at the pause state again, to stop or restart the device stream.
+    Wake,
 }
 
 /// Where a track's audio begins in the device's frame count.
@@ -338,6 +360,8 @@ impl Engine {
     /// Pauses or resumes output, within one device period.
     pub fn set_paused(&self, paused: bool) {
         self.shared.set_paused(paused);
+        // The decoder pauses and restarts the device stream itself.
+        self.send(Command::Wake);
     }
 
     /// Sets output volume from 0 to 1, within one device period.
@@ -659,6 +683,8 @@ struct Worker {
     transition: Transition,
     device_lost: Arc<AtomicBool>,
     output: Option<device::Output>,
+    /// When the decoder first saw the current pause.
+    paused_since: Option<Instant>,
     chain: Option<Chain>,
     current: Option<Deck>,
     /// The next track, fading in over `current`.
@@ -697,6 +723,7 @@ impl Worker {
             transition: Transition::Gapless,
             device_lost: Arc::new(AtomicBool::new(false)),
             output: None,
+            paused_since: None,
             chain: None,
             current: None,
             incoming: None,
@@ -717,21 +744,29 @@ impl Worker {
     fn run(mut self) {
         self.reopen(INITIAL_FORMAT);
         loop {
+            self.settle_stream();
             let command = if self.has_work() {
                 match self.commands.try_recv() {
                     Ok(command) => Some(command),
                     Err(TryRecvError::Empty) => None,
                     Err(TryRecvError::Disconnected) => return,
                 }
-            } else {
-                match self.commands.recv_timeout(IDLE_WAIT) {
+            } else if let Some(wait) = self.idle_wait() {
+                match self.commands.recv_timeout(wait) {
                     Ok(command) => Some(command),
                     Err(RecvTimeoutError::Timeout) => None,
                     Err(RecvTimeoutError::Disconnected) => return,
                 }
+            } else {
+                match self.commands.recv() {
+                    Ok(command) => Some(command),
+                    Err(_) => return,
+                }
             };
             if let Some(command) = command {
-                self.interrupt.store(false, Ordering::Release);
+                if !matches!(command, Command::Wake) {
+                    self.interrupt.store(false, Ordering::Release);
+                }
                 self.handle(command);
                 continue;
             }
@@ -740,6 +775,44 @@ impl Worker {
             }
             self.check_events();
             self.fill();
+        }
+    }
+
+    /// How long to wait for a command when there is no decoding to do, or `None` to wait for one.
+    ///
+    /// A ring draining before a format change is watched closely, so the new
+    /// format starts on time. A paused, stopped stream waits for the command
+    /// that resumes it.
+    fn idle_wait(&self) -> Option<Duration> {
+        let Some(output) = &self.output else {
+            return Some(RESTING_WAIT);
+        };
+        if self.gate.is_some() {
+            Some(IDLE_WAIT)
+        } else if !self.shared.paused() {
+            Some(REFILL_WAIT)
+        } else if output.is_halted() {
+            None
+        } else {
+            Some(RESTING_WAIT)
+        }
+    }
+
+    /// Pauses the device stream once a pause has lasted [`HALT_AFTER`], and restarts it on resume.
+    fn settle_stream(&mut self) {
+        let Some(output) = &mut self.output else {
+            return;
+        };
+        if !self.shared.paused() {
+            self.paused_since = None;
+            if output.resume().is_err() {
+                self.device_lost.store(true, Ordering::Release);
+            }
+            return;
+        }
+        let since = *self.paused_since.get_or_insert_with(Instant::now);
+        if since.elapsed() >= HALT_AFTER {
+            output.halt();
         }
     }
 
@@ -863,6 +936,8 @@ impl Worker {
             }
             Command::SetOutput(config) => self.switch_output(config),
             Command::SetFfmpeg(ffmpeg) => self.ffmpeg = ffmpeg,
+            // The loop settles the stream before it waits again.
+            Command::Wake => {}
         }
     }
 

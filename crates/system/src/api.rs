@@ -29,7 +29,7 @@ use std::{
     net::{Ipv4Addr, SocketAddr},
     sync::{Arc, RwLock},
     thread::JoinHandle,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use overture_playback::Repeat;
@@ -129,7 +129,40 @@ pub struct ApiStatus {
     /// Index of the current track in [`ApiStatus::queue`].
     pub queue_index: Option<usize>,
     /// Seconds until the sleep timer stops playback.
+    ///
+    /// Worked out from [`ApiStatus::sleep_deadline`] by [`ApiStatus::at`].
     pub sleep_remaining_secs: Option<u64>,
+    /// When [`ApiStatus::position_ms`] was taken, while audio plays.
+    ///
+    /// [`ApiStatus::at`] moves the position on by the time since, so the app
+    /// need not wake to keep it current.
+    #[serde(skip)]
+    pub position_taken: Option<Instant>,
+    /// When the sleep timer stops playback, while one runs.
+    #[serde(skip)]
+    pub sleep_deadline: Option<Instant>,
+}
+
+impl ApiStatus {
+    /// The status as it stands at `now`, with the position and the sleep timer moved on.
+    #[must_use]
+    pub fn at(&self, now: Instant) -> Self {
+        let mut status = self.clone();
+        if let Some(taken) = self.position_taken {
+            let elapsed = now.saturating_duration_since(taken).as_millis();
+            let moved = self
+                .position_ms
+                .saturating_add(u64::try_from(elapsed).unwrap_or(u64::MAX));
+            status.position_ms = match &self.track {
+                Some(track) if track.duration_ms > 0 => moved.min(track.duration_ms),
+                _ => moved,
+            };
+        }
+        if let Some(deadline) = self.sleep_deadline {
+            status.sleep_remaining_secs = Some(deadline.saturating_duration_since(now).as_secs());
+        }
+        status
+    }
 }
 
 impl Default for ApiStatus {
@@ -144,6 +177,8 @@ impl Default for ApiStatus {
             queue: Vec::new(),
             queue_index: None,
             sleep_remaining_secs: None,
+            position_taken: None,
+            sleep_deadline: None,
         }
     }
 }
@@ -368,9 +403,10 @@ impl Handler {
                 Reply::Error(413, "body too large")
             } else {
                 let path = request.url().split('?').next().unwrap_or("").to_owned();
+                let now = Instant::now();
                 let status = self.status.read().map_or_else(
-                    |poisoned| poisoned.into_inner().clone(),
-                    |status| status.clone(),
+                    |poisoned| poisoned.into_inner().at(now),
+                    |status| status.at(now),
                 );
                 route(request.method(), &path, &body, &status)
             }
@@ -580,6 +616,28 @@ mod tests {
         assert_eq!(fixture.get("/status", Some("nope")).0, 401);
         assert_eq!(fixture.get("/status", Some(TOKEN)).0, 200);
         assert!(fixture.commands.try_recv().is_err());
+    }
+
+    #[test]
+    fn the_position_and_sleep_timer_move_on_while_read() {
+        let taken = Instant::now();
+        let mut status = ApiStatus {
+            playing: true,
+            track: Some(ApiTrack {
+                duration_ms: 10_000,
+                ..ApiTrack::default()
+            }),
+            position_ms: 1_000,
+            position_taken: Some(taken),
+            sleep_deadline: Some(taken + Duration::from_secs(60)),
+            ..ApiStatus::default()
+        };
+        let later = status.at(taken + Duration::from_millis(2_500));
+        assert_eq!(later.position_ms, 3_500);
+        assert_eq!(later.sleep_remaining_secs, Some(57));
+        assert_eq!(status.at(taken + Duration::from_secs(30)).position_ms, 10_000);
+        status.position_taken = None;
+        assert_eq!(status.at(taken + Duration::from_secs(5)).position_ms, 1_000);
     }
 
     #[test]

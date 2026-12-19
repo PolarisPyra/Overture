@@ -271,6 +271,23 @@ pub struct WgpuRenderer {
     needs_redraw: bool,
 }
 
+impl Drop for WgpuRenderer {
+    /// Drops the shared GPU context with the last window, unloading the device.
+    ///
+    /// The Vulkan device, its driver heaps and shader compiler cost tens of
+    /// megabytes; an app left running in the tray with no window should not hold
+    /// them. The next window to open creates the context again, as after a lost device.
+    fn drop(&mut self) {
+        #[cfg(not(target_family = "wasm"))]
+        if self.is_last_window()
+            && let Some(context) = self.context.take()
+        {
+            self.state = RendererState::Released;
+            *context.borrow_mut() = None;
+        }
+    }
+}
+
 impl WgpuRenderer {
     fn core(&self) -> Option<&WgpuRendererCore> {
         match &self.state {
@@ -2266,6 +2283,19 @@ impl WgpuRenderer {
         // Release surface-bound GPU resources eagerly so the underlying native
         // window can be destroyed before the renderer itself is dropped.
         self.state = RendererState::Released;
+    }
+
+    /// Whether this renderer is the last window sharing its GPU context.
+    ///
+    /// The platform client holds one reference and every live renderer another,
+    /// so two references left means no other window draws with the context.
+    #[cfg(not(target_family = "wasm"))]
+    fn is_last_window(&self) -> bool {
+        /// The platform client's reference plus this renderer's own.
+        const CLIENT_AND_SELF: usize = 2;
+        self.context
+            .as_ref()
+            .is_some_and(|context| Rc::strong_count(context) <= CLIENT_AND_SELF)
     }
 
     /// Returns true if the GPU device was lost and recovery is needed.

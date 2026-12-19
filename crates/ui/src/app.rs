@@ -711,7 +711,7 @@ impl AppView {
             let track = &library.tracks[index];
             let player = self.store.clone();
             let queue = Arc::clone(&indices);
-            let image = track_cover(&library, index, Quality::Thumb, window, cx);
+            let image = track_cover(&library, index, Quality::fit(40.0, window), window, cx);
             list = list.child(
                 div()
                     .id(("search-song", index))
@@ -1393,6 +1393,10 @@ fn watch_deferred_system_fonts(cx: &mut App) {
 
 /// Starts the desktop application.
 pub fn run() {
+    // Both before any thread starts: one sets an environment variable, the
+    // other must shape the allocator before other threads create arenas.
+    crate::gpu::skip_software_vulkan();
+    overture_system::memory::limit_heap();
     crate::startup::mark("main entered");
     crate::startup::install_logger();
     let single_instance = std::env::var_os("OVERTURE_TRACE_STARTUP").is_none()
@@ -1491,7 +1495,14 @@ pub fn run() {
                 move |cx, closed| {
                     let is_main =
                         (*main_window.borrow()).is_some_and(|handle| handle.window_id() == closed);
-                    if is_main && !store.read(cx).config.interface.window.close_to_tray {
+                    if !is_main {
+                        return;
+                    }
+                    if store.read(cx).config.interface.window.close_to_tray {
+                        // Nothing is on screen in the tray: free the covers with
+                        // the window, whose GPU device goes with its renderer.
+                        crate::covers::release_all(cx);
+                    } else {
                         cx.quit();
                     }
                 }

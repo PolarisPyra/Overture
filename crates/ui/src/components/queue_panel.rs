@@ -482,7 +482,7 @@ impl RowContext<'_> {
                 }
             })
             .child(cover(
-                track_cover(self.library, index, Quality::Thumb, window, cx),
+                track_cover(self.library, index, Quality::fit(THUMB, window), window, cx),
                 THUMB,
                 THUMB_RADIUS,
                 palette,

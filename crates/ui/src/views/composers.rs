@@ -491,9 +491,15 @@ fn composer_row(
     cx: &mut App,
 ) -> AnyElement {
     let thumb = cover_with(
-        entry
-            .sample_track
-            .and_then(|track| track_cover(library, track, Quality::Thumb, window, cx)),
+        entry.sample_track.and_then(|track| {
+            track_cover(
+                library,
+                track,
+                Quality::fit(COMPOSER_THUMB, window),
+                window,
+                cx,
+            )
+        }),
         Icon::Composer,
         COMPOSER_THUMB,
         RADIUS_THUMB,

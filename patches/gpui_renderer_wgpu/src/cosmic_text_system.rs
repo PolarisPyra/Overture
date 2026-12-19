@@ -416,6 +416,49 @@ impl CosmicTextSystemState {
         Ok(())
     }
 
+    /// Loads the one face of `name` that a fallback chain draws glyphs from.
+    ///
+    /// A chain only ever uses a single face per fallback family, so loading the
+    /// whole family mapped every file of it for nothing: Noto Sans ships 74
+    /// faces and Noto Sans CJK seven collections, about 27 MB of resident font
+    /// data that no glyph was ever drawn from. The upright face of normal
+    /// weight is the one taken. Returns `None` when the family is not
+    /// installed or its face has no Latin glyphs, as `load_family` would skip it.
+    fn load_fallback_face(&mut self, name: &str, features: &FontFeatures) -> Result<Option<FontId>> {
+        let query = cosmic_text::fontdb::Query {
+            families: &[cosmic_text::fontdb::Family::Name(name)],
+            weight: Weight::NORMAL,
+            stretch: Stretch::Normal,
+            style: Style::Normal,
+        };
+        let Some(database_id) = self.font_system.db().query(&query) else {
+            return Ok(None);
+        };
+        let key = LoadedFontKey {
+            database_id,
+            font: FontKey::new(SharedString::from(name.to_owned()), features.clone(), None),
+        };
+        if let Some(&font_id) = self.loaded_font_ids_by_key.get(&key) {
+            return Ok(Some(font_id));
+        }
+        let font = self
+            .font_system
+            .get_font(database_id, Weight::NORMAL)
+            .context("Could not load font")?;
+        if font.as_swash().charmap().map('m') == 0 {
+            return Ok(None);
+        }
+        let font_id = FontId(self.loaded_fonts.len());
+        self.loaded_fonts.push(LoadedFont {
+            font,
+            features: cosmic_font_features(features)?,
+            has_color_glyphs: has_color_glyphs(self.font_system.db(), database_id),
+            user_fallback_chain: Arc::from(Vec::new()),
+        });
+        self.loaded_font_ids_by_key.insert(key, font_id);
+        Ok(Some(font_id))
+    }
+
     #[profiling::function]
     fn load_family(
         &mut self,
@@ -429,26 +472,14 @@ impl CosmicTextSystemState {
             fallbacks.cloned(),
         );
 
-        // recurse with `fallbacks = None` so a fallback family cannot pull in
-        // another chain. missing fallback families are dropped so a typo in
+        // each fallback family loads one face with no chain of its own, so a
+        // fallback cannot pull in another chain. missing fallback families are dropped so a typo in
         // settings still lets the primary family load.
         let user_fallback_chain: Arc<[(FontId, SharedString)]> = match fallbacks {
             Some(fallbacks) if !fallbacks.fallback_list().is_empty() => {
                 let mut chain: Vec<(FontId, SharedString)> = Vec::new();
                 for fallback_name in fallbacks.fallback_list() {
-                    let fb_key = FontKey::new(
-                        SharedString::from(fallback_name.clone()),
-                        features.clone(),
-                        None,
-                    );
-                    let fb_ids = if let Some(cached) = self.font_ids_by_family_cache.get(&fb_key) {
-                        cached.clone()
-                    } else {
-                        let loaded = self.load_family(fallback_name, features, None)?;
-                        self.font_ids_by_family_cache.insert(fb_key, loaded.clone());
-                        loaded
-                    };
-                    let Some(&fb_id) = fb_ids.first() else {
+                    let Some(fb_id) = self.load_fallback_face(fallback_name, features)? else {
                         continue;
                     };
                     let db_id = self.loaded_fonts[fb_id.0].font.id();

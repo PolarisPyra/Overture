@@ -11,7 +11,7 @@ use std::{
     collections::HashSet,
     path::{Path, PathBuf},
     sync::Arc,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use gpui::{AsyncApp, Context, SharedString, Task, WeakEntity};
@@ -100,6 +100,8 @@ pub struct Store {
     shell: shell::Shell,
     /// Playlist details, smart playlists and ratings; see `collections`.
     pub collections: Collections,
+    /// Rescans every [`Config::auto_rescan_minutes`], while that is not zero.
+    auto_rescan: Option<Task<()>>,
     _tasks: Vec<Task<()>>,
 }
 
@@ -186,6 +188,7 @@ impl Store {
             save_pending: false,
             shell: shell::Shell::default(),
             collections: Collections::default(),
+            auto_rescan: None,
             _tasks: vec![polling, commanding, measuring],
         };
         store.apply_startup_settings();
@@ -567,29 +570,32 @@ impl Store {
     pub fn set_auto_rescan_minutes(&mut self, minutes: u16, cx: &mut Context<Self>) {
         if self.config.auto_rescan_minutes != minutes {
             self.config.auto_rescan_minutes = minutes;
+            self.start_auto_rescan(cx);
             self.save_later(cx);
             cx.notify();
         }
     }
 
+    /// Schedules the automatic rescans, replacing any schedule before.
+    ///
+    /// With automatic rescans off nothing is scheduled, so the app does not
+    /// wake to look at the setting; changing it schedules again.
     fn start_auto_rescan(&mut self, cx: &mut Context<Self>) {
-        let task = cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let mut last_scan = Instant::now();
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_secs(15))
-                    .await;
-                let minutes = this
-                    .update(cx, |store, _| store.config.auto_rescan_minutes)
-                    .unwrap_or(0);
-                let interval = Duration::from_secs(u64::from(minutes) * 60);
-                if !interval.is_zero() && last_scan.elapsed() >= interval {
-                    let _ = this.update(cx, |store, cx| store.rescan(cx));
-                    last_scan = Instant::now();
+        let interval = Duration::from_secs(u64::from(self.config.auto_rescan_minutes) * 60);
+        if interval.is_zero() {
+            self.auto_rescan = None;
+            return;
+        }
+        self.auto_rescan = Some(cx.spawn(
+            async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                loop {
+                    cx.background_executor().timer(interval).await;
+                    if this.update(cx, |store, cx| store.rescan(cx)).is_err() {
+                        return;
+                    }
                 }
-            }
-        });
-        self._tasks.push(task);
+            },
+        ));
     }
 
     fn set_music_roots(&mut self, mut roots: Vec<PathBuf>, cx: &mut Context<Self>) {
@@ -896,11 +902,7 @@ fn rescan(
     progress: &ScanProgress,
 ) -> Result<Option<Library>, DatabaseError> {
     let mut database = Database::open(database)?;
-    let known = database
-        .tracks()?
-        .into_iter()
-        .map(|track| (track.path, (track.mtime, track.size)))
-        .collect();
+    let known = database.file_stamps()?;
     let mut scanned_by_path = std::collections::HashMap::new();
     let mut gone = HashSet::new();
     for root in roots {

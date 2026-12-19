@@ -30,8 +30,6 @@ use overture_system::{
 
 use super::{Store, StoreEvent};
 
-/// How often the position the API reports is refreshed.
-const API_POSITION_INTERVAL: Duration = Duration::from_secs(1);
 /// How often launches waiting for the library check whether it has loaded.
 const LIBRARY_WAIT: Duration = Duration::from_millis(250);
 /// Prefix of the ids the desktop gets for playlists.
@@ -473,7 +471,7 @@ impl Store {
         .detach();
     }
 
-    /// Carries out API commands and keeps the reported position current.
+    /// Carries out API commands.
     fn serve_api(&mut self, commands: async_channel::Receiver<ApiCommand>, cx: &mut Context<Self>) {
         let serving = cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             while let Ok(command) = commands.recv().await {
@@ -485,27 +483,7 @@ impl Store {
                 }
             }
         });
-        let ticking = cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            loop {
-                cx.background_executor().timer(API_POSITION_INTERVAL).await;
-                let updated = this.update(cx, |store, _| {
-                    let position = store.live().position;
-                    let sleep = store.sleep_remaining().map(|left| left.as_secs());
-                    let mut status = store
-                        .shell
-                        .desktop
-                        .api_status
-                        .write()
-                        .unwrap_or_else(PoisonError::into_inner);
-                    status.position_ms = millis(position);
-                    status.sleep_remaining_secs = sleep;
-                });
-                if updated.is_err() {
-                    break;
-                }
-            }
-        });
-        self.shell.desktop.api_tasks = vec![serving, ticking];
+        self.shell.desktop.api_tasks = vec![serving];
     }
 
     /// Refreshes what the API reports, while it runs.
@@ -545,7 +523,10 @@ impl Store {
             repeat: player.repeat,
             queue: tracks,
             queue_index,
-            sleep_remaining_secs: self.sleep_remaining().map(|left| left.as_secs()),
+            sleep_remaining_secs: None,
+            // The server moves these on as it answers, so nothing ticks here.
+            position_taken: player.playing.then(Instant::now),
+            sleep_deadline: self.shell.desktop.sleep.as_ref().map(|(deadline, _)| *deadline),
         };
         *self
             .shell

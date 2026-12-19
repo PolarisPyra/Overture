@@ -17,6 +17,7 @@ overture-playback.workspace = true
 overture-system.workspace = true
 async-channel.workspace = true
 log.workspace = true
+smol.workspace = true
 trash = "5.4.0"
 
 [lints]

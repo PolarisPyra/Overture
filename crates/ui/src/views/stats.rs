@@ -644,7 +644,7 @@ fn render_top_tracks_card(
             let index = library.index_of(entry.key)?;
             let track = &library.tracks[index];
             let thumb = cover_with(
-                track_cover(library, index, Quality::Thumb, window, cx),
+                track_cover(library, index, Quality::fit(RANK_THUMB, window), window, cx),
                 Icon::Song,
                 RANK_THUMB,
                 RADIUS_THUMB,
@@ -694,7 +694,15 @@ fn render_top_artists_card(
                 .position(|artist| artist.name.eq_ignore_ascii_case(&entry.key));
             let image = artist_index
                 .and_then(|idx| library.artists[idx].albums.first().copied())
-                .and_then(|album| album_cover(library, album.0, Quality::Thumb, window, cx));
+                .and_then(|album| {
+                    album_cover(
+                        library,
+                        album.0,
+                        Quality::fit(RANK_THUMB, window),
+                        window,
+                        cx,
+                    )
+                });
             let thumb = cover_with(image, Icon::Artist, RANK_THUMB, RANK_THUMB / 2.0, palette);
             let mut row = rank_row(
                 ("stats-artist", pos),
@@ -737,8 +745,9 @@ fn render_top_albums_card(
             let album_index = library.albums.iter().position(|album| {
                 album.title == entry.key.title && album.artist == entry.key.artist
             });
-            let image = album_index
-                .and_then(|album| album_cover(library, album, Quality::Thumb, window, cx));
+            let image = album_index.and_then(|album| {
+                album_cover(library, album, Quality::fit(RANK_THUMB, window), window, cx)
+            });
             let thumb = cover_with(image, Icon::Album, RANK_THUMB, RADIUS_THUMB, palette);
             let mut row = rank_row(
                 ("stats-album", pos),
@@ -819,7 +828,7 @@ fn render_most_skipped_card(
             let index = library.index_of(entry.key)?;
             let track = &library.tracks[index];
             let thumb = cover_with(
-                track_cover(library, index, Quality::Thumb, window, cx),
+                track_cover(library, index, Quality::fit(RANK_THUMB, window), window, cx),
                 Icon::Song,
                 RANK_THUMB,
                 RADIUS_THUMB,

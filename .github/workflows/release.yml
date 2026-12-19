@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: release-main
+  group: release-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -35,7 +35,7 @@ jobs:
       - if: runner.os == 'Linux'
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y libasound2-dev libdbus-1-dev libsmbclient-dev \
+          sudo apt-get install -y libjack-jackd2-dev libpulse-dev libasound2-dev libdbus-1-dev libsmbclient-dev \
             libpipewire-0.3-dev libfontconfig1-dev libwayland-dev libxkbcommon-x11-dev \
             libxcb-shape0-dev libxcb-xfixes0-dev libx11-xcb-dev libvulkan-dev libclang-dev
       - if: runner.os == 'macOS'

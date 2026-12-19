@@ -19,7 +19,7 @@ use crate::{components::glass, theme::palette};
 /// Space between the discs and the tray's edge.
 const PAD: f32 = 4.0;
 /// Space between discs lying side by side.
-const GAP: f32 = 3.0;
+const GAP: f32 = 8.0;
 /// Most discs that lie side by side.
 ///
 /// An album with more fans them out like a stack, each tucked under the next,

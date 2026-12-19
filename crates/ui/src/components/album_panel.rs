@@ -42,7 +42,7 @@ static TABULAR_NUMBERS: LazyLock<gpui::FontFeatures> =
 pub const ROW: f32 = 26.0;
 /// Space between numbered rows.
 pub const ROW_GAP: f32 = 2.0;
-/// Edge of the Play key and the engraved actions beside it.
+/// Edge of each album action.
 pub const ACTION_EDGE: f32 = 34.0;
 /// Space between track columns.
 const COLUMN_GAP: f32 = 12.0;
@@ -72,7 +72,7 @@ pub const CLOSE_GLYPH: f32 = 14.0;
 pub const CLOSE_INSET: f32 = RADIUS_CARD - CLOSE_EDGE / 2.0;
 /// Height of a numbered row in the roomier panel of the album docks.
 pub const ROOMY_ROW: f32 = 34.0;
-/// Edge of the Play key and the engraved actions in the roomier panel.
+/// Edge of each album action in the roomier panel.
 pub const ROOMY_ACTION_EDGE: f32 = 40.0;
 
 /// Type and control sizes of one panel density.
@@ -86,10 +86,8 @@ struct Sizes {
     title: (f32, f32),
     /// The artist and facts line.
     facts: f32,
-    /// Edge of the Play key and the engraved actions.
+    /// Edge of each album action.
     action: f32,
-    /// Label size inside the Play key.
-    play: f32,
     /// Space between the cover and the facts beside it.
     cover_gap: f32,
     /// Diameter of the discs in the tray.
@@ -105,7 +103,6 @@ impl Sizes {
                 title: (24.0, 30.0),
                 facts: 14.5,
                 action: ROOMY_ACTION_EDGE,
-                play: 14.5,
                 cover_gap: 18.0,
                 disc: ROOMY_DISC,
             }
@@ -116,7 +113,6 @@ impl Sizes {
                 title: (18.0, 24.0),
                 facts: 13.0,
                 action: ACTION_EDGE,
-                play: 13.0,
                 cover_gap: 14.0,
                 disc: DISC,
             }
@@ -500,8 +496,7 @@ pub fn album_panel(
         .artists
         .iter()
         .position(|artist| artist.name == entry.artist);
-    let (play, shuffle, heart) = (store.clone(), store.clone(), store.clone());
-    let (play_tracks, shuffle_tracks) = (Arc::clone(&tracks), Arc::clone(&tracks));
+    let (shuffle, heart) = (store.clone(), store.clone());
     let heart_ids: Vec<TrackId> = tracks
         .iter()
         .map(|&index| library.tracks[index].id)
@@ -568,43 +563,15 @@ pub fn album_panel(
             &palette,
         )
     };
-    let player = &store.read(cx).player;
-    let current = player.track.is_some_and(|id| heart_ids.contains(&id));
-    let label = if current && player.playing {
-        "Pause"
-    } else {
-        "Play"
-    };
-    let play_key = div()
-        .id(format!("{id}-play"))
-        .h(px(sizes.action))
-        .min_w(px(sizes.play * 3.3))
-        .flex()
-        .items_center()
-        .cursor_pointer()
-        .text_size(px(sizes.play))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(palette.fg2)
-        .hover(move |s| s.text_color(palette.fg))
-        .child(label)
-        .on_click(move |_, _, cx| {
-            play.update(cx, |store, cx| {
-                if current {
-                    store.toggle(cx)
-                } else {
-                    store.play(&play_tracks, 0, cx)
-                }
-            })
-        });
     let actions = div()
         .flex()
         .items_center()
         .gap(px(6.0))
+        .ml(px(-sizes.action * (1.0 - ACTION_GLYPH) / 2.0))
         .flex_none()
-        .child(play_key)
         .child(
             key("shuffle", Icon::Shuffle, false).on_click(move |_, _, cx| {
-                shuffle.update(cx, |store, cx| store.shuffle_play(&shuffle_tracks, cx));
+                shuffle.update(cx, |store, cx| store.shuffle_play(&tracks, cx));
             }),
         )
         .child(

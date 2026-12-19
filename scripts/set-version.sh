@@ -10,12 +10,11 @@ version=${1:?usage: set-version.sh VERSION}
 sed -i.bak "/^\[workspace.package\]/,/^\[/s/^version = \".*\"/version = \"$version\"/" Cargo.toml
 rm Cargo.toml.bak
 
-# Workspace members are the lockfile packages with no source line. The first pass finds them, the
-# second rewrites the version line that follows each one's name.
+# Workspace members are the overture-* packages in the lockfile; the patched GPUI crates have no
+# source line either but keep their own versions.
 tmp=$(mktemp)
 awk -v version="$version" '
-    FNR == NR { if (/^name = /) { member[$3] = 1; last = $3 } if (/^source = /) delete member[last]; next }
     /^name = / { name = $3 }
-    /^version = / && name in member { $0 = "version = \"" version "\"" }
-    { print }' Cargo.lock Cargo.lock > "$tmp"
+    /^version = / && name ~ /^"overture-/ { $0 = "version = \"" version "\"" }
+    { print }' Cargo.lock > "$tmp"
 mv "$tmp" Cargo.lock

@@ -1,0 +1,1178 @@
+//! Songs list, search results, and settings pages.
+
+// Rust guideline compliant 2026-10-09
+
+use std::{cell::Cell, rc::Rc, sync::Arc};
+
+use gpui::{
+    Context, Entity, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
+    PathPromptOptions, Render, ScrollStrategy, SharedString, StatefulInteractiveElement as _,
+    Styled as _, UniformListScrollHandle, Window,
+    component::{
+        button::{Button, ButtonVariants as _},
+        menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
+    },
+    div,
+    prelude::FluentBuilder as _,
+    px, uniform_list,
+};
+use overture_system::Theme;
+
+use crate::{
+    assets::{Icon, icon},
+    components::{
+        controls::{empty, switch},
+        song_table::{self, SongRows},
+        ticks::tick_slider,
+    },
+    nav::{Route, Router},
+    store::Store,
+    theme::palette,
+    tokens::PAGE_BOTTOM,
+    views::{
+        page::{header, list_scroll_area, page_frame, play_actions, surface_button_variant},
+        settings,
+    },
+};
+
+/// Height of the spectrum under the now-playing cover.
+const SPECTRUM_HEIGHT: f32 = 64.0;
+/// Space between the track's text and the spectrum.
+const SPECTRUM_GAP: f32 = 16.0;
+
+/// Lyric text sizes offered in settings, in points.
+const LYRIC_SIZES: [(&str, f32); 4] = [
+    ("Small", 16.0),
+    ("Medium", 20.0),
+    ("Large", 24.0),
+    ("Extra large", 30.0),
+];
+
+/// The Lyrics section of the settings page.
+fn lyrics_settings(
+    store: &Entity<Store>,
+    lyrics: overture_system::settings::LyricsSettings,
+    palette: &crate::theme::Palette,
+    cx: &mut gpui::App,
+) -> gpui::AnyElement {
+    use overture_system::settings::LyricsAlignment;
+
+    let row =
+        |label: &'static str, note: Option<&'static str>, control: gpui::AnyElement| {
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(20.0))
+                .py(px(12.0))
+                .border_t_1()
+                .border_color(palette.line)
+                .child(div().flex().flex_col().gap(px(2.0)).child(label).when_some(
+                    note,
+                    |d, note| {
+                        d.child(
+                            div()
+                                .text_size(crate::layout::font(13.0))
+                                .text_color(palette.fg2)
+                                .child(note),
+                        )
+                    },
+                ))
+                .child(control)
+        };
+    let toggle =
+        |id: &'static str, on: bool, change: fn(&mut overture_system::settings::LyricsSettings)| {
+            let store = store.clone();
+            switch(id, on, palette, move |cx| {
+                store.update(cx, |store, cx| store.set_lyrics_settings(change, cx));
+            })
+        };
+
+    let synced = toggle("lyrics-synced-toggle", lyrics.show_synced, |l| {
+        l.show_synced = !l.show_synced;
+    });
+    let follow = toggle("lyrics-follow-toggle", lyrics.auto_scroll, |l| {
+        l.auto_scroll = !l.auto_scroll;
+    });
+    let online = toggle("lyrics-online-toggle", lyrics.fetch_online, |l| {
+        l.fetch_online = !l.fetch_online;
+    });
+    let prefer_synced = toggle("lyrics-prefer-synced-toggle", lyrics.prefer_synced, |l| {
+        l.prefer_synced = !l.prefer_synced;
+    });
+
+    let alignment_name = |alignment| match alignment {
+        LyricsAlignment::Left => "Left",
+        LyricsAlignment::Center => "Center",
+        LyricsAlignment::Right => "Right",
+    };
+    let align_store = store.clone();
+    let current_alignment = lyrics.alignment;
+    let alignment = select(
+        "lyrics-alignment",
+        alignment_name(current_alignment),
+        136.0,
+        palette,
+        cx,
+        move |mut menu, _, _| {
+            for choice in [
+                LyricsAlignment::Left,
+                LyricsAlignment::Center,
+                LyricsAlignment::Right,
+            ] {
+                let store = align_store.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(alignment_name(choice))
+                        .checked(choice == current_alignment)
+                        .on_click(move |_, _, cx| {
+                            store.update(cx, |store, cx| {
+                                store.set_lyrics_settings(|l| l.alignment = choice, cx);
+                            });
+                        }),
+                );
+            }
+            menu
+        },
+    );
+
+    let current_size = lyrics.font_size();
+    let size_name = LYRIC_SIZES
+        .iter()
+        .min_by(|a, b| {
+            (a.1 - current_size)
+                .abs()
+                .total_cmp(&(b.1 - current_size).abs())
+        })
+        .map_or("Medium", |size| size.0);
+    let size_store = store.clone();
+    let size = select(
+        "lyrics-size",
+        size_name,
+        136.0,
+        palette,
+        cx,
+        move |mut menu, _, _| {
+            for (name, points) in LYRIC_SIZES {
+                let store = size_store.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(name)
+                        .checked(name == size_name)
+                        .on_click(move |_, _, cx| {
+                            store.update(cx, |store, cx| {
+                                store.set_lyrics_settings(|l| l.font_size = points, cx);
+                            });
+                        }),
+                );
+            }
+            menu
+        },
+    );
+
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_w_0()
+        .max_w(px(820.0))
+        .gap(px(4.0))
+        .child(
+            div()
+                .mb(px(4.0))
+                .text_size(crate::layout::font(18.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child("Lyrics"),
+        )
+        .child(row(
+            "Highlight words as they are sung",
+            Some("Turn off to show synced lyrics as plain text."),
+            synced,
+        ))
+        .child(row(
+            "Follow the current line",
+            Some("Scrolls the lyrics along with the song."),
+            follow,
+        ))
+        .child(row("Alignment", None, alignment))
+        .child(row("Text size", None, size))
+        .child(row(
+            "Look for lyrics online",
+            Some("Searches for songs that have no lyrics in their tags or next to the file."),
+            online,
+        ))
+        .child(row(
+            "Prefer synced lyrics",
+            Some("Looks online for timed lyrics even when a song has plain ones."),
+            prefer_synced,
+        ))
+        .into_any_element()
+}
+
+/// Names of [`crate::theme::ACCENTS`], in the same order.
+const ACCENT_NAMES: [&str; 8] = [
+    "Blue", "Violet", "Pink", "Red", "Orange", "Yellow", "Green", "Cyan",
+];
+
+/// A settings select: shows the current choice and opens a menu of choices below it.
+/// Height of a button or dropdown in settings.
+pub(crate) const CONTROL_HEIGHT: f32 = 46.0;
+/// Width a settings dropdown gains over the width its caller asks for.
+const SELECT_GROWTH: f32 = 28.0;
+/// Padding beside the label of a settings button.
+pub(crate) const BUTTON_PAD_X: f32 = 20.0;
+/// Padding above and below the label of a settings button.
+const BUTTON_PAD_Y: f32 = 13.0;
+
+pub(crate) fn select(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<SharedString>,
+    width: f32,
+    palette: &crate::theme::Palette,
+    cx: &mut gpui::App,
+    build: impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static,
+) -> gpui::AnyElement {
+    Button::new(id)
+        .custom(surface_button_variant(palette, cx))
+        .bg(palette.bg3)
+        .h(px(CONTROL_HEIGHT))
+        .w(px(width + SELECT_GROWTH))
+        .px(px(16.0))
+        .rounded(px(8.0))
+        .child(
+            div()
+                .text_size(crate::layout::font(crate::tokens::TEXT))
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(label.into())
+                .child(icon(Icon::CaretDown, 14.0, palette.fg2)),
+        )
+        .dropdown_menu(move |menu, window, cx| {
+            build(menu.min_w(px(width + SELECT_GROWTH)), window, cx)
+        })
+        .into_any_element()
+}
+
+/// Library pages that show tracks, search results, or preferences.
+pub struct LibraryPage {
+    store: Entity<Store>,
+    router: Entity<Router>,
+    settings_scroll: gpui::ScrollHandle,
+    list: UniformListScrollHandle,
+    last_route: Option<Route>,
+    settings_section: usize,
+    /// Whether the albums-per-row slider is being dragged.
+    columns_drag: Rc<Cell<bool>>,
+    /// The last tracks sorted for the songs table: input, sort, revision, output.
+    sorted: Option<SortedTracks>,
+    /// Serial of the last [`crate::nav::Reveal`] the songs table scrolled to.
+    revealed: u64,
+    /// Spectrum under the now-playing cover.
+    visualizer: Entity<crate::components::visualizer::Visualizer>,
+}
+
+/// Tracks in table order, kept until their input or sort changes.
+struct SortedTracks {
+    input: Arc<[usize]>,
+    sort: Option<overture_system::SongSort>,
+    revision: u64,
+    output: Arc<[usize]>,
+}
+
+impl std::fmt::Debug for LibraryPage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LibraryPage").finish_non_exhaustive()
+    }
+}
+
+impl LibraryPage {
+    /// Creates a page that follows the shared route and library.
+    pub fn new(store: Entity<Store>, router: Entity<Router>, cx: &mut Context<Self>) -> Self {
+        cx.observe(&store, |_, _, cx| cx.notify()).detach();
+        cx.observe(&router, |_, _, cx| cx.notify()).detach();
+        let visualizer = gpui::AppContext::new(cx, |cx| {
+            crate::components::visualizer::Visualizer::new(store.clone(), cx)
+        });
+        Self {
+            store,
+            router,
+            visualizer,
+            settings_scroll: gpui::ScrollHandle::new(),
+            list: UniformListScrollHandle::new(),
+            last_route: None,
+            settings_section: 0,
+            columns_drag: Rc::default(),
+            sorted: None,
+            revealed: 0,
+        }
+    }
+
+    fn tracks(
+        &mut self,
+        indices: Arc<[usize]>,
+        title: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let state = self.store.read(cx);
+        let sort = state.config.songs_table.sort;
+        let revision = state.revision;
+        let fresh = self.sorted.as_ref().is_some_and(|sorted| {
+            sorted.sort == sort && sorted.revision == revision && sorted.input == indices
+        });
+        if !fresh {
+            self.sorted = Some(SortedTracks {
+                output: song_table::sorted(&state.library, &indices, sort),
+                input: Arc::clone(&indices),
+                sort,
+                revision,
+            });
+        }
+        let ordered = self
+            .sorted
+            .as_ref()
+            .map_or_else(|| Arc::clone(&indices), |sorted| Arc::clone(&sorted.output));
+        // A song picked from the search field scrolls into the middle of the list.
+        if let Some(reveal) = self
+            .router
+            .read(cx)
+            .reveal
+            .filter(|reveal| reveal.serial != self.revealed)
+        {
+            self.revealed = reveal.serial;
+            let position = state
+                .library
+                .index_of(reveal.track)
+                .and_then(|index| ordered.iter().position(|&shown| shown == index));
+            if let Some(position) = position {
+                self.list.scroll_to_item(position, ScrollStrategy::Center);
+            }
+        }
+        let table = state.config.songs_table.clone();
+        let rows = SongRows::new(Arc::clone(&ordered), window, &self.store, &self.router, cx);
+        let palette = palette(cx);
+        if indices.is_empty() {
+            return page_frame(window)
+                .child(header(title, Some("0 songs".into()), div(), &palette))
+                .child(
+                    empty(
+                        Icon::Song,
+                        "No songs yet",
+                        "Choose a music folder in Settings to scan your library.",
+                        &palette,
+                    )
+                    .flex_1(),
+                )
+                .into_any_element();
+        }
+        page_frame(window)
+            .child(header(
+                title,
+                Some(format!("{} songs", indices.len()).into()),
+                play_actions("songs", &ordered, &self.store, &palette),
+                &palette,
+            ))
+            .child(song_table::header(&rows, &table, &palette, &self.store))
+            .child(list_scroll_area(
+                uniform_list("library-tracks", indices.len(), move |range, window, cx| {
+                    rows.render(range, window, cx)
+                })
+                .track_scroll(self.router.read(cx).scroll.bind(&self.list))
+                .size_full()
+                .pb(px(PAGE_BOTTOM)),
+            ))
+            .into_any_element()
+    }
+
+    fn settings(&self, window: &Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let palette = palette(cx);
+        let config = self.store.read(cx).config.clone();
+        const SECTIONS: [&str; 12] = [
+            "Appearance",
+            "Styles",
+            "Playback",
+            "Equalizer",
+            "Output",
+            "Library",
+            "Lyrics",
+            "Offline & cache",
+            "Play on",
+            "Window",
+            "Device sync",
+            "Shortcuts",
+        ];
+        let active = self.settings_section.min(SECTIONS.len() - 1);
+        let store = self.store.clone();
+        let section_page = cx.entity();
+        let section_links = SECTIONS.iter().enumerate().map(|(index, title)| {
+            let page = section_page.clone();
+            let link_store = self.store.clone();
+            div()
+                .id(gpui::ElementId::NamedInteger(
+                    "settings-section".into(),
+                    index as u64,
+                ))
+                .w_full()
+                .px(px(16.0))
+                .py(px(12.0))
+                .rounded(px(8.0))
+                .text_color(if index == active {
+                    palette.fg
+                } else {
+                    palette.fg2
+                })
+                .bg(if index == active {
+                    palette.accent.alpha(0.14)
+                } else {
+                    gpui::Hsla::transparent_black()
+                })
+                .cursor_pointer()
+                .hover(|style| style.bg(palette.bg3))
+                .child(*title)
+                .on_click(move |_, _, cx| {
+                    page.update(cx, |page, cx| {
+                        page.settings_section = index;
+                        cx.notify();
+                    });
+                    // These panes show what is on the machine right now.
+                    link_store.update(cx, |store, cx| match *title {
+                        "Output" => store.refresh_output_devices(cx),
+                        "Offline & cache" => store.refresh_cache_usage(cx),
+                        _ => {}
+                    });
+                })
+        });
+        let width = crate::layout::content_width(window, self.router.read(cx));
+        let compact = width < 850. || (config.text_scale > 110 && width < 1050.);
+        let section_title = SECTIONS[active];
+        let kit = settings::Kit {
+            store: &self.store,
+            palette: &palette,
+            compact,
+        };
+        let settings_pane = if section_title == "Appearance" {
+            let theme_name = match config.theme {
+                Theme::Dark => "Dark",
+                Theme::Black => "Black",
+                Theme::Light => "Light",
+            };
+            let theme_store = store.clone();
+            let current_theme = config.theme;
+            let theme_control = select(
+                "appearance-theme",
+                theme_name,
+                136.0,
+                &palette,
+                cx,
+                move |mut menu, _, _| {
+                    for (label, theme) in [
+                        ("Dark", Theme::Dark),
+                        ("Black", Theme::Black),
+                        ("Light", Theme::Light),
+                    ] {
+                        let store = theme_store.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(label)
+                                .checked(theme == current_theme)
+                                .on_click(move |_, _, cx| {
+                                    store.update(cx, |store, cx| store.set_surfaces(theme, cx))
+                                }),
+                        );
+                    }
+                    menu
+                },
+            );
+            let accent_store = store.clone();
+            let accent_control = div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child({
+                    let accent = config.accent;
+                    let label = crate::theme::ACCENTS
+                        .iter()
+                        .position(|color| *color == accent)
+                        .map_or("Custom", |i| ACCENT_NAMES[i]);
+                    select(
+                        "accent-mode",
+                        label,
+                        146.0,
+                        &palette,
+                        cx,
+                        move |mut menu, _, _| {
+                            for (&hex, &name) in
+                                crate::theme::ACCENTS.iter().zip(ACCENT_NAMES.iter())
+                            {
+                                let store = accent_store.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::element(move |_, _| {
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(10.0))
+                                            .child(
+                                                div()
+                                                    .size(px(12.0))
+                                                    .rounded(px(3.0))
+                                                    .bg(crate::theme::color(hex)),
+                                            )
+                                            .child(name)
+                                    })
+                                    .checked(hex == accent)
+                                    .on_click(
+                                        move |_, _, cx| {
+                                            store.update(cx, |store, cx| store.set_accent(hex, cx))
+                                        },
+                                    ),
+                                );
+                            }
+                            menu
+                        },
+                    )
+                })
+                .child(
+                    div()
+                        .size(px(CONTROL_HEIGHT))
+                        .p(px(6.0))
+                        .rounded(px(8.0))
+                        .bg(palette.bg3)
+                        .child(
+                            div()
+                                .size_full()
+                                .rounded(px(3.0))
+                                .bg(crate::theme::color(config.accent)),
+                        ),
+                );
+            let choice = |id: &'static str,
+                          options: &'static [(u8, &'static str)],
+                          current: u8,
+                          apply: fn(&mut overture_system::Config, u8),
+                          cx: &mut gpui::App| {
+                let target = store.clone();
+                let label = options
+                    .iter()
+                    .find(|o| o.0 == current)
+                    .unwrap_or(&options[0])
+                    .1;
+                select(id, label, 180., &palette, cx, move |mut menu, _, _| {
+                    for &(value, name) in options {
+                        let target = target.clone();
+                        menu =
+                            menu.item(PopupMenuItem::new(name).checked(value == current).on_click(
+                                move |_, _, cx| {
+                                    target.update(cx, |s, cx| {
+                                        s.change_sizing(|c| apply(c, value), cx)
+                                    })
+                                },
+                            ));
+                    }
+                    menu
+                })
+            };
+            let scale = choice(
+                "interface-scale",
+                &[
+                    (0, "Auto"),
+                    (80, "80%"),
+                    (90, "90%"),
+                    (100, "100%"),
+                    (110, "110%"),
+                    (125, "125%"),
+                    (150, "150%"),
+                ],
+                config.ui_scale,
+                |c, v| c.ui_scale = v,
+                cx,
+            );
+            let density = choice(
+                "interface-density",
+                &[(0, "Compact"), (1, "Comfortable"), (2, "Spacious")],
+                config.density,
+                |c, v| c.density = v,
+                cx,
+            );
+            let text = choice(
+                "text-scale",
+                &[(90, "90%"), (100, "100%"), (110, "110%"), (125, "125%")],
+                config.text_scale,
+                |c, v| c.text_scale = v,
+                cx,
+            );
+            let bar_art = choice(
+                "bar-art",
+                &[(0, "Spinning CD"), (1, "Album cover")],
+                config.bar_art,
+                |c, v| c.bar_art = v,
+                cx,
+            );
+            let reset_store = store.clone();
+            let reset = Button::new("reset-sizing")
+                .label("Reset to defaults")
+                .h(px(CONTROL_HEIGHT))
+                .px(px(BUTTON_PAD_X))
+                .on_click(move |_, _, cx| {
+                    reset_store.update(cx, |s, cx| {
+                        s.change_sizing(
+                            |c| {
+                                let defaults = overture_system::Config::default();
+                                c.ui_scale = defaults.ui_scale;
+                                c.text_scale = defaults.text_scale;
+                                c.density = defaults.density;
+                                c.album_columns = defaults.album_columns;
+                            },
+                            cx,
+                        )
+                    });
+                });
+            const FEWEST_COLUMNS: u8 = 5;
+            const MOST_COLUMNS: u8 = 20;
+            let chosen_columns = config.album_columns.clamp(FEWEST_COLUMNS, MOST_COLUMNS);
+            let column_labels: Vec<SharedString> = (FEWEST_COLUMNS..=MOST_COLUMNS)
+                .rev()
+                .map(|columns| {
+                    match columns {
+                        MOST_COLUMNS => "S",
+                        FEWEST_COLUMNS => "L",
+                        _ => "",
+                    }
+                    .into()
+                })
+                .collect();
+            let chosen_stop = usize::from(MOST_COLUMNS - chosen_columns);
+            let columns_store = store.clone();
+            let columns_control = tick_slider(
+                "album-columns",
+                &column_labels,
+                chosen_stop,
+                &self.columns_drag,
+                &palette,
+                move |stop, _, cx| {
+                    columns_store.update(cx, |store, cx| {
+                        // The stop index is below 16, so it fits in a u8.
+                        #[expect(clippy::cast_possible_truncation, reason = "stop < 16")]
+                        let columns = MOST_COLUMNS - stop as u8;
+                        store.set_album_columns(columns, cx);
+                    });
+                },
+            );
+            let setting_row =
+                |label: &'static str, hint: Option<SharedString>, control: gpui::AnyElement| {
+                    div()
+                        .flex()
+                        .when(compact, |row| row.flex_col())
+                        .when(!compact, |row| row.items_center())
+                        .gap(px(if compact { 8. } else { 20. }))
+                        .py(px(12.0))
+                        .border_b_1()
+                        .border_color(palette.line)
+                        .child(
+                            div()
+                                .when(!compact, |d| d.flex_1())
+                                .min_w(px(0.0))
+                                .child(label)
+                                .children(hint.map(|hint| {
+                                    div()
+                                        .mt(px(4.0))
+                                        .text_size(crate::layout::font(12.0))
+                                        .text_color(palette.fg2)
+                                        .child(hint)
+                                })),
+                        )
+                        .child(div().w(px(340.0)).max_w_full().flex_none().child(control))
+                };
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .max_w(px(820.0))
+                .child(
+                    div()
+                        .mb(px(10.0))
+                        .text_size(crate::layout::font(18.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("Appearance"),
+                )
+                .child(setting_row("Theme", None, theme_control.into_any_element()))
+                .child(setting_row(
+                    "Accent color",
+                    Some("The desktop accent follows your selected Overture color.".into()),
+                    accent_control.into_any_element(),
+                ))
+                .child(setting_row(
+                    "Interface scale",
+                    Some("Auto follows the window size.".into()),
+                    scale,
+                ))
+                .child(setting_row("Interface density", None, density))
+                .child(setting_row("Text size", None, text))
+                .child(setting_row(
+                    "Album artwork size",
+                    Some("Drag right for larger covers in Albums.".into()),
+                    columns_control.into_any_element(),
+                ))
+                .child(setting_row(
+                    "Player bar artwork",
+                    Some("How the playing album is drawn in the bar at the bottom.".into()),
+                    bar_art,
+                ))
+                .children(
+                    settings::appearance_rows(&kit, &config).into_iter().map(
+                        |(label, hint, control)| setting_row(label, Some(hint.into()), control),
+                    ),
+                )
+                .child(setting_row(
+                    "Display settings",
+                    None,
+                    reset.into_any_element(),
+                ))
+                .into_any_element()
+        } else if section_title == "Playback" {
+            settings::playback(&kit, &config, cx)
+        } else if section_title == "Library" {
+            let store = self.store.clone();
+            let roots = config.music_folders();
+            let folder_rows = roots.iter().enumerate().map(|(index, folder)| {
+                let folder_path = folder.clone();
+                let remove_store = self.store.clone();
+                div()
+                    .id(gpui::ElementId::NamedInteger(
+                        "music-folder".into(),
+                        index as u64,
+                    ))
+                    .flex()
+                    .items_center()
+                    .gap(px(12.0))
+                    .py(px(12.0))
+                    .border_b_1()
+                    .border_color(palette.line)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_color(palette.fg2)
+                            .child(folder.display().to_string()),
+                    )
+                    .child(
+                        div()
+                            .id(gpui::ElementId::NamedInteger(
+                                "remove-music-folder".into(),
+                                index as u64,
+                            ))
+                            .size(px(40.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_full()
+                            .cursor_pointer()
+                            .hover(|style| style.bg(palette.bg3))
+                            .child(icon(Icon::Close, 16.0, palette.fg2))
+                            .on_click(move |_, _, cx| {
+                                remove_store.update(cx, |store, cx| {
+                                    store.remove_music_folder(&folder_path, cx);
+                                })
+                            }),
+                    )
+            });
+            let scan_active = self.store.read(cx).scan.is_some();
+            let add_folder = div()
+                .id("add-music-folder")
+                .mt(px(12.0))
+                .px(px(BUTTON_PAD_X))
+                .py(px(BUTTON_PAD_Y))
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .rounded(px(8.0))
+                .bg(palette.bg3)
+                .cursor_pointer()
+                .child(icon(Icon::Plus, 16.0, palette.fg))
+                .child("Add music folder")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let selection = cx.prompt_for_paths(PathPromptOptions {
+                        files: false,
+                        directories: true,
+                        multiple: true,
+                        prompt: Some("Add music folders".into()),
+                    });
+                    let store = this.store.clone();
+                    cx.spawn(async move |_, cx| {
+                        if let Ok(Ok(Some(paths))) = selection.await {
+                            store.update(cx, |store, cx| {
+                                store.add_music_folders(paths, cx);
+                            });
+                        }
+                    })
+                    .detach();
+                }));
+            let watch_enabled = config.watch_folders;
+            let watch_store = self.store.clone();
+            let watch_control = div()
+                .id("watch-folders-toggle")
+                .w(px(40.0))
+                .h(px(22.0))
+                .p(px(3.0))
+                .flex()
+                .items_center()
+                .rounded_full()
+                .bg(if watch_enabled {
+                    palette.accent
+                } else {
+                    palette.bg4
+                })
+                .child(div().size(px(16.0)).rounded_full().bg(if watch_enabled {
+                    palette.on_accent
+                } else {
+                    palette.fg2
+                }));
+            let watch_control = if watch_enabled {
+                watch_control.justify_end()
+            } else {
+                watch_control.justify_start()
+            }
+            .cursor_pointer()
+            .on_click(move |_, _, cx| {
+                watch_store.update(cx, |store, cx| {
+                    store.set_watch_folders(!watch_enabled, cx);
+                })
+            });
+            let scan_on_start = config.scan_folders_on_start;
+            let startup_store = self.store.clone();
+            let startup_control = div()
+                .id("scan-on-start-toggle")
+                .w(px(40.0))
+                .h(px(22.0))
+                .p(px(3.0))
+                .flex()
+                .items_center()
+                .rounded_full()
+                .bg(if scan_on_start {
+                    palette.accent
+                } else {
+                    palette.bg4
+                })
+                .child(div().size(px(16.0)).rounded_full().bg(if scan_on_start {
+                    palette.on_accent
+                } else {
+                    palette.fg2
+                }));
+            let startup_control = if scan_on_start {
+                startup_control.justify_end()
+            } else {
+                startup_control.justify_start()
+            }
+            .cursor_pointer()
+            .on_click(move |_, _, cx| {
+                startup_store.update(cx, |store, cx| {
+                    store.set_scan_folders_on_start(!scan_on_start, cx);
+                })
+            });
+            let rescan_minutes = config.auto_rescan_minutes;
+            let interval_store = self.store.clone();
+            let health_router = self.router.clone();
+            let interval_label = if rescan_minutes == 0 {
+                "Off".to_owned()
+            } else {
+                format!("{rescan_minutes} min")
+            };
+            let interval_control = select(
+                "auto-rescan-interval",
+                interval_label,
+                112.0,
+                &palette,
+                cx,
+                move |mut menu, _, _| {
+                    for minutes in [0, 15, 30, 60, 120] {
+                        let store = interval_store.clone();
+                        let label = if minutes == 0 {
+                            "Off".to_owned()
+                        } else {
+                            format!("{minutes} min")
+                        };
+                        menu = menu.item(
+                            PopupMenuItem::new(label)
+                                .checked(minutes == rescan_minutes)
+                                .on_click(move |_, _, cx| {
+                                    store.update(cx, |store, cx| {
+                                        store.set_auto_rescan_minutes(minutes, cx)
+                                    })
+                                }),
+                        );
+                    }
+                    menu
+                },
+            );
+            let config_row = |label: &'static str, control: gpui::AnyElement| {
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(20.0))
+                    .py(px(12.0))
+                    .border_t_1()
+                    .border_color(palette.line)
+                    .child(label)
+                    .child(control)
+            };
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .max_w(px(820.0))
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .mb(px(4.0))
+                        .text_size(crate::layout::font(18.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("Music library"),
+                )
+                .children(folder_rows)
+                .when(roots.is_empty(), |pane| {
+                    pane.child(
+                        div()
+                            .py(px(12.0))
+                            .border_b_1()
+                            .border_color(palette.line)
+                            .text_color(palette.fg2)
+                            .child("No music folders selected."),
+                    )
+                })
+                .child(add_folder)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .my(px(8.0))
+                        .child(
+                            div()
+                                .id("rescan")
+                                .w(px(176.0))
+                                .px(px(BUTTON_PAD_X))
+                                .py(px(BUTTON_PAD_Y))
+                                .rounded(px(8.0))
+                                .bg(palette.bg3)
+                                .when(!roots.is_empty() && !scan_active, |button| {
+                                    button.cursor_pointer()
+                                })
+                                .text_color(if roots.is_empty() || scan_active {
+                                    palette.fg3
+                                } else {
+                                    palette.fg
+                                })
+                                .child(if scan_active {
+                                    "Scanning library..."
+                                } else {
+                                    "Rescan library"
+                                })
+                                .on_click(move |_, _, cx| {
+                                    store.update(cx, |store, cx| store.rescan(cx))
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id("library-health")
+                                .px(px(BUTTON_PAD_X))
+                                .py(px(BUTTON_PAD_Y))
+                                .rounded(px(8.0))
+                                .bg(palette.bg3)
+                                .cursor_pointer()
+                                .text_color(palette.fg)
+                                .child("Check library health")
+                                .on_click(move |_, _, cx| {
+                                    health_router
+                                        .update(cx, |router, cx| router.go(Route::Health, cx));
+                                }),
+                        ),
+                )
+                .child(config_row(
+                    "Scan folders at launch",
+                    startup_control.into_any_element(),
+                ))
+                .child(config_row(
+                    "Rescan local folders every",
+                    interval_control.into_any_element(),
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(20.0))
+                        .py(px(12.0))
+                        .border_t_1()
+                        .border_color(palette.line)
+                        .child("Watch local folders for changes")
+                        .child(watch_control),
+                )
+                .children(settings::library_rows(&kit, &config, cx))
+                .into_any_element()
+        } else if section_title == "Lyrics" {
+            lyrics_settings(&self.store, config.lyrics, &palette, cx)
+        } else {
+            match section_title {
+                "Styles" => settings::styles(&kit, &config),
+                "Equalizer" => settings::equalizer(&kit, &config, cx),
+                "Output" => settings::output(&kit, &config, cx),
+                "Offline & cache" => settings::offline(&kit, cx),
+                "Play on" => settings::play_on(&kit, &config, cx),
+                "Window" => settings::window(&kit, &config),
+                "Device sync" => settings::device_sync(&kit, &config, cx),
+                _ => settings::shortcuts(&kit, cx),
+            }
+        };
+        page_frame(window)
+            .id("settings-page")
+            .track_scroll(self.router.read(cx).scroll.bind(&self.settings_scroll))
+            .overflow_y_scroll()
+            .pb(px(PAGE_BOTTOM))
+            .child(header("Settings", None, div(), &palette))
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .when(width < 590., |d| d.flex_col())
+                    .gap(px(28.0))
+                    .child(
+                        div()
+                            .w(px(if compact { 150. } else { 200. }))
+                            .flex_none()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .children(section_links),
+                    )
+                    .child(settings_pane),
+            )
+            .into_any_element()
+    }
+}
+
+impl Render for LibraryPage {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let route = self.router.read(cx).route;
+        if self.last_route != Some(route) {
+            self.list = UniformListScrollHandle::new();
+            self.last_route = Some(route);
+        }
+        match route {
+            Route::Songs => {
+                let indices: Arc<[usize]> = (0..self.store.read(cx).library.tracks.len())
+                    .collect::<Vec<_>>()
+                    .into();
+                self.tracks(indices, "Songs", window, cx)
+            }
+            Route::Search => {
+                let state = self.store.read(cx);
+                let query = state.search_query.trim();
+                // An empty query lists every song; otherwise the search syntax applies.
+                let indices: Arc<[usize]> = if query.is_empty() {
+                    (0..state.library.tracks.len()).collect::<Vec<_>>().into()
+                } else {
+                    overture_library::search_tracks(&state.library, query).into()
+                };
+                self.tracks(indices, "Search", window, cx)
+            }
+            Route::Settings => self.settings(window, cx),
+            Route::NowPlaying => {
+                let state = self.store.read(cx);
+                let colors = palette(cx);
+                let Some(index) = state.current_index() else {
+                    return empty(
+                        Icon::Song,
+                        "Nothing playing",
+                        "Play a song to see it here.",
+                        &colors,
+                    )
+                    .size_full()
+                    .into_any_element();
+                };
+                let library = Arc::clone(&state.library);
+                let track = &library.tracks[index];
+                let metrics = crate::layout::LayoutMetrics::current(window, &state.config);
+                let width = crate::layout::content_width(window, self.router.read(cx));
+                let show_spectrum = state.config.interface.visualizer;
+                // The spectrum and its gap come out of the height the cover may take.
+                let spectrum_room = if show_spectrum {
+                    SPECTRUM_HEIGHT + SPECTRUM_GAP
+                } else {
+                    0.0
+                };
+                let edge = metrics
+                    .now_playing_edge(width, crate::layout::window_height(window) - spectrum_room);
+                let toggle_store = self.store.clone();
+                let spectrum_toggle = crate::components::controls::icon_button(
+                    "spectrum-toggle",
+                    Icon::Waveform,
+                    if show_spectrum {
+                        colors.accent
+                    } else {
+                        colors.fg3
+                    },
+                    &colors,
+                )
+                .on_click(move |_, _, cx| {
+                    toggle_store.update(cx, |store, cx| store.set_visualizer(!show_spectrum, cx));
+                });
+                let quality =
+                    crate::covers::Quality::for_physical_edge(edge * window.scale_factor());
+                let image = crate::covers::track_cover(&library, index, quality, window, cx);
+                page_frame(window)
+                    .items_center()
+                    .justify_center()
+                    .gap(px(8.))
+                    .pb(px(16.))
+                    .child(crate::components::artwork::cover(
+                        image,
+                        edge,
+                        crate::tokens::RADIUS_COVER,
+                        &colors,
+                    ))
+                    .child(
+                        div()
+                            .max_w_full()
+                            .truncate()
+                            .text_size(crate::layout::font(24.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(SharedString::from(Arc::clone(&track.title))),
+                    )
+                    .child(
+                        div()
+                            .max_w_full()
+                            .truncate()
+                            .child(SharedString::from(Arc::clone(&track.artist))),
+                    )
+                    .child(
+                        div()
+                            .max_w_full()
+                            .truncate()
+                            .text_color(colors.fg2)
+                            .child(SharedString::from(Arc::clone(&track.album))),
+                    )
+                    .when(show_spectrum, |page| {
+                        page.child(
+                            div()
+                                .mt(px(SPECTRUM_GAP - 8.0))
+                                .w(px(edge))
+                                .h(px(SPECTRUM_HEIGHT))
+                                .child(self.visualizer.clone()),
+                        )
+                    })
+                    .child(spectrum_toggle)
+                    .into_any_element()
+            }
+            _ => empty(
+                Icon::Song,
+                "Nothing here",
+                "Select a page from the navigation bar.",
+                &palette(cx),
+            )
+            .size_full()
+            .into_any_element(),
+        }
+    }
+}

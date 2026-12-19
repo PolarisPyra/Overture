@@ -1,0 +1,21 @@
+{
+  "subsonic-response": {
+    "status": "ok",
+    "version": "1.16.1",
+    "openSubsonic": true,
+    "openSubsonicExtensions": [
+      {
+        "name": "songLyrics",
+        "versions": [
+          1
+        ]
+      },
+      {
+        "name": "transcodeOffset",
+        "versions": [
+          1
+        ]
+      }
+    ]
+  }
+}

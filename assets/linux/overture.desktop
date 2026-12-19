@@ -1,0 +1,29 @@
+[Desktop Entry]
+Type=Application
+Version=1.5
+Name=Overture
+GenericName=Music Player
+Comment=Play and organize your music library
+Exec=overture %U
+TryExec=overture
+Icon=overture
+Terminal=false
+Categories=AudioVideo;Audio;Player;
+Keywords=music;audio;player;playlist;flac;mp3;library;
+MimeType=audio/aac;audio/flac;audio/mp4;audio/mpeg;audio/ogg;audio/opus;audio/vnd.wave;audio/wav;audio/webm;audio/x-aiff;audio/x-ape;audio/x-flac;audio/x-m4a;audio/x-mp3;audio/x-mpeg;audio/x-musepack;audio/x-opus+ogg;audio/x-vorbis+ogg;audio/x-wav;audio/x-wavpack;audio/x-dsf;audio/x-dff;audio/x-mpegurl;audio/x-scpls;application/vnd.apple.mpegurl;application/xspf+xml;
+StartupNotify=true
+StartupWMClass=overture
+SingleMainWindow=true
+Actions=PlayPause;Next;Previous;
+
+[Desktop Action PlayPause]
+Name=Play/Pause
+Exec=overture --play-pause
+
+[Desktop Action Next]
+Name=Next Track
+Exec=overture --next
+
+[Desktop Action Previous]
+Name=Previous Track
+Exec=overture --previous

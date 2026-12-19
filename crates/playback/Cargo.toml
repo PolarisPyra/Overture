@@ -1,0 +1,16 @@
+[package]
+name = "overture-playback"
+description = "Queue, transport and playback state for Overture."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+overture-audio.workspace = true
+overture-library.workspace = true
+serde = { workspace = true, features = ["derive"] }
+thiserror.workspace = true
+
+[lints]
+workspace = true

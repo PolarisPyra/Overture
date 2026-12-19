@@ -1,0 +1,21 @@
+[package]
+name = "overture-online"
+description = "Online services for Overture: scrobbling, artist information, lyrics and radio directories."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+ureq.workspace = true
+url.workspace = true
+md-5.workspace = true
+quick-xml.workspace = true
+serde = { workspace = true, features = ["derive", "std"] }
+serde_json.workspace = true
+
+[dev-dependencies]
+tiny_http.workspace = true
+
+[lints]
+workspace = true

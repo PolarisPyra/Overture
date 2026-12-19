@@ -1,0 +1,39 @@
+[package]
+name = "overture-system"
+description = "Settings, paths, desktop media controls and key bindings for Overture."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+overture-playback.workspace = true
+serde = { workspace = true, features = ["derive", "std"] }
+serde_json.workspace = true
+dirs.workspace = true
+async-channel.workspace = true
+tiny_http.workspace = true
+zip.workspace = true
+getrandom.workspace = true
+tray-icon.workspace = true
+image = { workspace = true, features = ["png"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+mpris-server.workspace = true
+smol.workspace = true
+keyring = { workspace = true, features = ["sync-secret-service", "crypto-rust"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { workspace = true, features = ["apple-native"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { workspace = true, features = ["windows-native"] }
+
+[target.'cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))'.dependencies]
+keyring.workspace = true
+
+[dev-dependencies]
+ureq.workspace = true
+
+[lints]
+workspace = true

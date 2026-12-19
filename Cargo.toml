@@ -1,0 +1,128 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/audio",
+    "crates/library",
+    "crates/playback",
+    "crates/system",
+    "crates/ui",
+    "crates/desktop",
+    "crates/providers",
+    "crates/cast",
+    "crates/online",
+    "crates/services",
+]
+default-members = ["crates/desktop"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.100"
+
+[workspace.dependencies]
+overture-audio = { path = "crates/audio", version = "0.1.0" }
+overture-library = { path = "crates/library", version = "0.1.0" }
+overture-playback = { path = "crates/playback", version = "0.1.0" }
+overture-system = { path = "crates/system", version = "0.1.0" }
+overture-ui = { path = "crates/ui", version = "0.1.0" }
+overture-providers = { path = "crates/providers", version = "0.1.0" }
+overture-cast = { path = "crates/cast", version = "0.1.0" }
+overture-online = { path = "crates/online", version = "0.1.0" }
+
+# GPUI through Longbridge's gpui-kit from crates.io, as Patchwork uses it: GPUI itself
+# (`gpui-pre`) plus its base and component layers. `use gpui::...` resolves to gpui-kit.
+gpui = { package = "gpui-kit", version = "1.0" }
+# Decoding only; samples reach the device through cpal.
+symphonia = { version = "0.5.5", default-features = false }
+cpal = { version = "0.18", default-features = false }
+# Lock-free single-producer, single-consumer ring between the decoder and the device callback.
+rtrb = "0.4"
+# audio crate
+# Opus decoding through libopus (built from source by opusic-sys), plugged into Symphonia 0.5.
+symphonia-adapter-libopus = "0.2.9"
+lofty = "0.25"
+image = { version = "0.25", default-features = false }
+rusqlite = { version = "0.40", default-features = false }
+walkdir = "2.5"
+rayon = "1.12"
+notify = { version = "8.2", default-features = false }
+serde = { version = "1", default-features = false }
+serde_json = "1"
+dirs = "6"
+thiserror = "2"
+async-channel = "2"
+# Diagnostic records from GPUI and the libraries, shown by the startup trace.
+log = "0.4"
+smol = "2"
+mpris-server = "0.10"
+# System tray icon on every platform. On Linux the ksni backend serves a StatusNotifierItem
+# over D-Bus itself, so neither GTK nor libappindicator is needed.
+tray-icon = { version = "0.28.0", default-features = false, features = ["ksni"] }
+# library crate
+# Diacritics-insensitive search folds text through NFD decomposition.
+unicode-normalization = "0.1.26"
+# providers crate
+# Blocking HTTP client with rustls; no async runtime is required by consumers.
+ureq = { version = "3.5", default-features = false, features = ["rustls", "gzip"] }
+quick-xml = "0.41"
+md-5 = "0.10"
+sha2 = "0.10"
+base64 = "0.22"
+getrandom = "0.3"
+url = "2.5"
+httpdate = "1"
+# SMB access through the system libsmbclient.
+pavao = "0.3"
+tiny_http = "0.12"
+# system crate
+# OS credential stores (Secret Service, Keychain, Credential Manager) for provider secrets.
+keyring = { version = "3.6", default-features = false }
+# Settings backups are single zip archives; only deflate is needed.
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+# cast crate
+# Pure-Rust mDNS browser (Chromecast, Kodi); runs its own thread, no async runtime.
+mdns-sd = { version = "0.22", default-features = false }
+# TLS for the Chromecast CASTV2 channel; the ring provider is selected explicitly.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+
+[workspace.lints.rust]
+ambiguous_negative_literals = "warn"
+missing_debug_implementations = "warn"
+redundant_imports = "warn"
+redundant_lifetimes = "warn"
+trivial_numeric_casts = "warn"
+unsafe_op_in_unsafe_fn = "warn"
+unused_lifetimes = "warn"
+
+[workspace.lints.clippy]
+complexity = { level = "warn", priority = -1 }
+correctness = { level = "warn", priority = -1 }
+perf = { level = "warn", priority = -1 }
+style = { level = "warn", priority = -1 }
+suspicious = { level = "warn", priority = -1 }
+allow_attributes_without_reason = "warn"
+clone_on_ref_ptr = "warn"
+empty_structs_with_brackets = "warn"
+undocumented_unsafe_blocks = "warn"
+
+# GPUI drops frames unoptimized. Dependencies build once, so optimizing them keeps debug
+# rebuilds of Overture quick while it still scrolls at full frame rate.
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+
+# Local patches to gpui_renderer_wgpu for instant startup:
+# 1. Defer system fontdb scan off the startup critical path.
+# 2. Try Vulkan before probing EGL/OpenGL drivers.
+# 3. Persist Vulkan pipeline cache across launches.
+[patch.crates-io]
+gpui_renderer_wgpu = { path = "patches/gpui_renderer_wgpu" }
+
+# Responsive popup menu rows and selection highlights.
+gpui-component = { path = "patches/gpui-component" }

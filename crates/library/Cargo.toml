@@ -1,0 +1,22 @@
+[package]
+name = "overture-library"
+description = "Music library: scanning, tags, artwork, storage and search for Overture."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+lofty.workspace = true
+image = { workspace = true, features = ["jpeg", "png", "webp"] }
+rusqlite = { workspace = true, features = ["bundled", "cache"] }
+walkdir.workspace = true
+rayon.workspace = true
+notify = { workspace = true, features = ["macos_fsevent"] }
+thiserror.workspace = true
+serde = { workspace = true, features = ["derive", "std"] }
+serde_json.workspace = true
+unicode-normalization.workspace = true
+
+[lints]
+workspace = true

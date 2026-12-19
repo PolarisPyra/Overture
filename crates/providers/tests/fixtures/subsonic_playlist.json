@@ -1,0 +1,22 @@
+{
+  "subsonic-response": {
+    "status": "ok",
+    "version": "1.16.1",
+    "playlist": {
+      "id": "pl-1",
+      "name": "Favorites",
+      "owner": "alice",
+      "songCount": 2,
+      "entry": [
+        {
+          "id": "so-3",
+          "title": "Airbag"
+        },
+        {
+          "id": "so-1",
+          "title": "Dogs"
+        }
+      ]
+    }
+  }
+}

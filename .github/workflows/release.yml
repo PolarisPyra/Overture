@@ -1,0 +1,79 @@
+name: Release
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: release-main
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            platform: linux-x64
+          - os: macos-15
+            platform: macos-arm64
+          - os: windows-2025
+            platform: windows-x64
+    runs-on: ${{ matrix.os }}
+    env:
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
+      CMAKE_POLICY_VERSION_MINIMUM: "3.5"
+    steps:
+      - uses: actions/checkout@v4
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y libasound2-dev libdbus-1-dev libsmbclient-dev \
+            libpipewire-0.3-dev libfontconfig1-dev libwayland-dev libxkbcommon-x11-dev \
+            libxcb-shape0-dev libxcb-xfixes0-dev libx11-xcb-dev libvulkan-dev libclang-dev
+      - if: runner.os == 'macOS'
+        run: |
+          test "$(uname -m)" = arm64
+          xcrun -sdk macosx metal -v || xcodebuild -downloadComponent MetalToolchain
+      - run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --locked --release -p overture-desktop
+      - shell: bash
+        run: |
+          mkdir dist
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            cp target/release/overture-desktop.exe dist/overture-windows-x64.exe
+          else
+            mv target/release/overture-desktop target/release/overture
+            tar -czf dist/overture-${{ matrix.platform }}.tar.gz -C target/release overture
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.platform }}
+          path: dist/*
+          compression-level: 0
+          retention-days: 1
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "main-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" dist/* \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest \
+            --title "Overture ${GITHUB_SHA:0:7}" --notes "Built from main at $GITHUB_SHA"

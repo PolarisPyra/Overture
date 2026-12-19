@@ -1,0 +1,33 @@
+{
+  "subsonic-response": {
+    "status": "ok",
+    "version": "1.16.1",
+    "artists": {
+      "ignoredArticles": "The",
+      "index": [
+        {
+          "name": "P",
+          "artist": [
+            {
+              "id": "ar-1",
+              "name": "Pink Floyd",
+              "albumCount": 2,
+              "coverArt": "ar-1",
+              "starred": "2024-01-02T03:04:05Z"
+            }
+          ]
+        },
+        {
+          "name": "R",
+          "artist": [
+            {
+              "id": "ar-2",
+              "name": "Radiohead",
+              "albumCount": 1
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

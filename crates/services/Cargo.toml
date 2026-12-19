@@ -1,0 +1,23 @@
+[package]
+name = "overture-services"
+description = "Background services for Overture: provider sync, offline cache, scrobbling, artist info and lyrics."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+overture-library.workspace = true
+overture-providers.workspace = true
+overture-online.workspace = true
+overture-system.workspace = true
+async-channel.workspace = true
+serde = { workspace = true, features = ["derive", "std"] }
+serde_json.workspace = true
+
+[dev-dependencies]
+tiny_http.workspace = true
+url.workspace = true
+
+[lints]
+workspace = true

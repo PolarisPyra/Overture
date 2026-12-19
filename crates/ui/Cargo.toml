@@ -1,0 +1,23 @@
+[package]
+name = "overture-ui"
+description = "The Overture window: library, coverflow, player and settings, drawn with GPUI."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+gpui.workspace = true
+overture-audio.workspace = true
+overture-cast.workspace = true
+image.workspace = true
+overture-library.workspace = true
+overture-online.workspace = true
+overture-playback.workspace = true
+overture-system.workspace = true
+async-channel.workspace = true
+log.workspace = true
+trash = "5.4.0"
+
+[lints]
+workspace = true

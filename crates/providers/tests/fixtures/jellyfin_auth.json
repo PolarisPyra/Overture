@@ -1,0 +1,8 @@
+{
+  "AccessToken": "jf-token-123",
+  "ServerId": "srv-1",
+  "User": {
+    "Id": "user-1",
+    "Name": "alice"
+  }
+}

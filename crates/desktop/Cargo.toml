@@ -1,0 +1,10 @@
+[package]
+name = "overture-desktop"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+overture-ui.workspace = true
+
+[lints]
+workspace = true

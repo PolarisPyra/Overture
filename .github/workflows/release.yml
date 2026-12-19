@@ -12,8 +12,26 @@ permissions:
   contents: read
 
 jobs:
-  build:
+  # The next version, YY.M.N: this month's next number, or .0 in a new month.
+  version:
     if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.next.outputs.version }}
+    steps:
+      - id: next
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ym=$(date -u +%y.%-m)
+          latest=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$ym." --jq '.[].ref | sub("refs/tags/"; "")' \
+            | grep -E "^$ym\.[0-9]+$" | sort -V | tail -n 1 || true)
+          if [ -n "$latest" ]; then next="$ym.$(( ${latest##*.} + 1 ))"; else next="$ym.0"; fi
+          echo "version=$next" >> "$GITHUB_OUTPUT"
+          echo "Version $next" >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    needs: version
     strategy:
       fail-fast: false
       matrix:
@@ -43,6 +61,8 @@ jobs:
           test "$(uname -m)" = arm64
           xcrun -sdk macosx metal -v || xcodebuild -downloadComponent MetalToolchain
       - run: rustup show active-toolchain
+      - shell: bash
+        run: scripts/set-version.sh "${{ needs.version.outputs.version }}"
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --locked --release -p overture-desktop
       - shell: bash
@@ -51,8 +71,7 @@ jobs:
           if [[ "$RUNNER_OS" == Windows ]]; then
             cp target/release/overture-desktop.exe dist/overture-windows-x64.exe
           else
-            mv target/release/overture-desktop target/release/overture
-            tar -czf dist/overture-${{ matrix.platform }}.tar.gz -C target/release overture
+            cp target/release/overture-desktop dist/overture-${{ matrix.platform }}
           fi
       - uses: actions/upload-artifact@v4
         with:
@@ -62,7 +81,7 @@ jobs:
           retention-days: 1
 
   publish:
-    needs: build
+    needs: [version, build]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -73,7 +92,8 @@ jobs:
           merge-multiple: true
       - env:
           GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
         run: |
-          gh release create "main-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" dist/* \
+          gh release create "$VERSION" dist/* \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest \
-            --title "Overture ${GITHUB_SHA:0:7}" --notes "Built from main at $GITHUB_SHA"
+            --title "Overture $VERSION" --generate-notes

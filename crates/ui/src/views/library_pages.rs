@@ -388,7 +388,7 @@ impl LibraryPage {
     fn settings(&self, window: &Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         let palette = palette(cx);
         let config = self.store.read(cx).config.clone();
-        const SECTIONS: [&str; 12] = [
+        const SECTIONS: [&str; 13] = [
             "Appearance",
             "Styles",
             "Playback",
@@ -401,6 +401,7 @@ impl LibraryPage {
             "Window",
             "Device sync",
             "Shortcuts",
+            "Updates",
         ];
         let active = self.settings_section.min(SECTIONS.len() - 1);
         let store = self.store.clone();
@@ -1022,6 +1023,7 @@ impl LibraryPage {
                 "Play on" => settings::play_on(&kit, &config, cx),
                 "Window" => settings::window(&kit, &config),
                 "Device sync" => settings::device_sync(&kit, &config, cx),
+                "Updates" => settings::updates(&kit, cx),
                 _ => settings::shortcuts(&kit, cx),
             }
         };

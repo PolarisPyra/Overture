@@ -17,6 +17,10 @@ zip.workspace = true
 getrandom.workspace = true
 tray-icon.workspace = true
 image = { workspace = true, features = ["png"] }
+ureq.workspace = true
+sha2.workspace = true
+self-replace.workspace = true
+thiserror.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 mpris-server.workspace = true
@@ -31,9 +35,6 @@ keyring = { workspace = true, features = ["windows-native"] }
 
 [target.'cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))'.dependencies]
 keyring.workspace = true
-
-[dev-dependencies]
-ureq.workspace = true
 
 [lints]
 workspace = true

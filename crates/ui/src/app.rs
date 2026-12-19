@@ -1453,6 +1453,7 @@ pub fn run() {
             crate::startup::mark("config and theme");
             let store = cx.new(|cx| Store::new(config, cx));
             crate::startup::mark("store ready");
+            crate::updater::start(cx);
             let router = cx.new(|_| Router::default());
             watch_deferred_system_fonts(cx);
             let main_window = Rc::new(RefCell::new(None));

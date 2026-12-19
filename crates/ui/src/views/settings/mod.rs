@@ -8,6 +8,7 @@
 mod app;
 mod services;
 mod sound;
+mod updates;
 
 use gpui::{
     AnyElement, App, ElementId, Entity, FontWeight, InteractiveElement as _, IntoElement as _,
@@ -20,6 +21,7 @@ pub(crate) use self::{
     app::{appearance_rows, shortcuts, styles, window},
     services::{device_sync, library_rows, offline, play_on},
     sound::{equalizer, output, playback},
+    updates::updates,
 };
 use crate::{
     assets::{Icon, icon},

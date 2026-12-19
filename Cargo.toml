@@ -15,20 +15,20 @@ members = [
 default-members = ["crates/desktop"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.0.0"
 edition = "2024"
 license = "MIT"
 rust-version = "1.100"
 
 [workspace.dependencies]
-overture-audio = { path = "crates/audio", version = "0.1.0" }
-overture-library = { path = "crates/library", version = "0.1.0" }
-overture-playback = { path = "crates/playback", version = "0.1.0" }
-overture-system = { path = "crates/system", version = "0.1.0" }
-overture-ui = { path = "crates/ui", version = "0.1.0" }
-overture-providers = { path = "crates/providers", version = "0.1.0" }
-overture-cast = { path = "crates/cast", version = "0.1.0" }
-overture-online = { path = "crates/online", version = "0.1.0" }
+overture-audio = { path = "crates/audio" }
+overture-library = { path = "crates/library" }
+overture-playback = { path = "crates/playback" }
+overture-system = { path = "crates/system" }
+overture-ui = { path = "crates/ui" }
+overture-providers = { path = "crates/providers" }
+overture-cast = { path = "crates/cast" }
+overture-online = { path = "crates/online" }
 
 # GPUI through Longbridge's gpui-kit from crates.io, as Patchwork uses it: GPUI itself
 # (`gpui-pre`) plus its base and component layers. `use gpui::...` resolves to gpui-kit.
@@ -64,6 +64,8 @@ tray-icon = { version = "0.28.0", default-features = false, features = ["ksni"] 
 unicode-normalization = "0.1.26"
 # providers crate
 # Blocking HTTP client with rustls; no async runtime is required by consumers.
+# Swaps the running executable for a downloaded update, on Windows too.
+self-replace = "1.5"
 ureq = { version = "3.5", default-features = false, features = ["rustls", "gzip"] }
 quick-xml = "0.41"
 md-5 = "0.10"

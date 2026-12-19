@@ -11,4 +11,5 @@ pub mod startup;
 pub mod store;
 pub mod theme;
 pub mod tokens;
+pub mod updater;
 pub mod views;

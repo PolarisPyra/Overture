@@ -10,6 +10,7 @@
 //! - [`instance`] keeps one running instance and forwards later launches.
 //! - [`MediaControls`] exposes playback to the desktop (MPRIS on Linux) and
 //!   puts an icon in the system tray whose menu raises or quits Overture.
+//! - [`updates`] checks GitHub for a newer release and installs it.
 //! - The functions re-exported from `paths` locate config, data and cache folders.
 
 // Rust guideline compliant 2026-10-09
@@ -29,6 +30,7 @@ pub mod secrets;
 pub mod settings;
 mod songs_table;
 mod tray;
+pub mod updates;
 
 #[doc(inline)]
 pub use config::{Config, DockSide, Theme};

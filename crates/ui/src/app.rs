@@ -23,9 +23,15 @@ use gpui::{
     Styled as _, Window, WindowOptions, div, point, px,
 };
 
-fn search_width(window: &Window) -> f32 {
-    (f32::from(crate::layout::viewport(window).width) * 0.38)
-        .clamp(crate::tokens::SEARCH_WIDTH, 920.)
+/// Width of the search pill, widening as its results open.
+///
+/// The closed pill stays compact; at full `progress` it is wide enough for
+/// the results and their footer, which hang from it at the same width.
+fn search_width(window: &Window, progress: f32) -> f32 {
+    let viewport = f32::from(crate::layout::viewport(window).width);
+    let closed = (viewport * 0.14).clamp(crate::tokens::SEARCH_WIDTH, 320.);
+    let open = (viewport * 0.28).clamp(340., 640.);
+    closed + (open - closed) * progress
 }
 
 const SEARCH_LIMIT: usize = 20;
@@ -560,9 +566,9 @@ impl AppView {
                     .items_center()
                     .gap(px(8.0))
                     .px(px(14.0))
-                    .w(px(search_width(window)))
+                    .w(px(search_width(window, progress)))
                     .min_w(px(0.0))
-                    .max_w(px(search_width(window) - 12. * progress))
+                    .max_w(px(search_width(window, progress) - 12. * progress))
                     .mx(px(6. * progress))
                     // Right-aligned, just before the settings button. The auto
                     // margin comes after `mx` so it wins the left margin.
@@ -755,7 +761,7 @@ impl AppView {
                 // Hangs from the open pill: same right inset and width, so the
                 // side borders line up with the pill's.
                 .right(px(drag_space(nav) + SETTINGS_SLOT + 6. * progress))
-                .w(px(search_width(window) - 12. * progress))
+                .w(px(search_width(window, progress) - 12. * progress))
                 .h(px((height + SEARCH_FOOTER) * progress))
                 .opacity(progress)
                 .overflow_hidden()

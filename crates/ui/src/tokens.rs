@@ -66,8 +66,8 @@ pub const ACTION: f32 = 44.0;
 pub const ACTION_PRIMARY: f32 = 52.0;
 /// Height of a pill button.
 pub const PILL: f32 = 36.0;
-/// Lower bound on the preferred search width before flex shrinking.
-pub const SEARCH_WIDTH: f32 = 420.0;
+/// Lower bound on the closed search pill's width before flex shrinking.
+pub const SEARCH_WIDTH: f32 = 170.0;
 
 /// Body text size.
 pub const TEXT: f32 = 14.0;

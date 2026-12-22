@@ -80,19 +80,19 @@ impl LayoutMetrics {
             ((13. + (scale - 1.) * 8.) * f32::from(config.text_scale) / 100.).clamp(12., 21.);
         // Keep the player bar sleek across every screen size (720p through 4K)
         // while honoring manual scaling settings.
-        let base_player = (88. * spacing).max(text * 3.0 + 45.);
+        let base_player = (96. * spacing).max(text * 3.0 + 50.);
         let player_cap = if config.ui_scale == 0 && config.density <= 1 && config.text_scale <= 100
         {
-            (height * 0.11).clamp(78., 112.)
+            (height * 0.12).clamp(84., 122.)
         } else {
-            (height * 0.18).max(80.)
+            (height * 0.19).max(86.)
         };
         Self {
             scale,
             text,
             nav: (46. * spacing).max(text + 27.).round(),
             // Two rows: the controls, and the seek bar with its times under them.
-            player: base_player.min(player_cap).max(78.).round(),
+            player: base_player.min(player_cap).max(84.).round(),
             row: (46. * spacing).max(text * 3.3).round(),
             cover: (132. * spacing).clamp(104., 172.),
         }
@@ -249,12 +249,12 @@ mod tests {
         let qhd = LayoutMetrics::new(2560., 1440., &config);
         let uhd = LayoutMetrics::new(3840., 2160., &config);
 
-        assert!(small.player >= 76. && small.player < laptop.player);
+        assert!(small.player >= 82. && small.player < laptop.player);
         assert!(laptop.player < fhd.player);
-        assert!(fhd.player <= 92., "1080p player stayed sleek: {}", fhd.player);
+        assert!(fhd.player <= 100., "1080p player stayed sleek: {}", fhd.player);
         assert!(fhd.player < qhd.player);
         assert!(qhd.player < uhd.player);
-        assert!(uhd.player <= 116., "4K player stayed sleek: {}", uhd.player);
+        assert!(uhd.player <= 124., "4K player stayed sleek: {}", uhd.player);
 
         assert!(playlist_sidebar_for(720.) < playlist_sidebar_for(1366.));
         assert!(playlist_sidebar_for(1366.) <= crate::tokens::SIDE);

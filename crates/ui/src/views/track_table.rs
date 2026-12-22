@@ -99,6 +99,18 @@ impl TrackTable {
         }
     }
 
+    /// Replaces the scroll handle (returning the old one) and clears row selection,
+    /// allowing multi-route views such as Playlists to preserve scroll per playlist.
+    pub fn swap_scroll(
+        &mut self,
+        handle: UniformListScrollHandle,
+        cx: &mut App,
+    ) -> UniformListScrollHandle {
+        self.selection
+            .update(cx, |table, _| table.selection.clear());
+        std::mem::replace(&mut self.list, handle)
+    }
+
     /// Scrolls back to the top, for a new page.
     pub fn reset(&mut self, cx: &mut App) {
         self.list = UniformListScrollHandle::new();
@@ -118,9 +130,15 @@ impl TrackTable {
         let fresh = self.sorted.as_ref().is_some_and(|sorted| {
             sorted.sort == sort
                 && sorted.revision == store.revision
-                && *sorted.source == *source.tracks
-                && sorted.source_positions.as_deref()
-                    == source.playlist.as_ref().map(|(_, positions)| &**positions)
+                && (Arc::ptr_eq(&sorted.source, &source.tracks)
+                    || *sorted.source == *source.tracks)
+                && match (&sorted.source_positions, &source.playlist) {
+                    (None, None) => true,
+                    (Some(cached), Some((_, positions))) => {
+                        Arc::ptr_eq(cached, positions) || **cached == **positions
+                    }
+                    _ => false,
+                }
         });
         if !fresh {
             let tracks = song_table::sorted(&store.library, &source.tracks, sort);

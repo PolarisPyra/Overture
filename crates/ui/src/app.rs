@@ -17,7 +17,7 @@ use gpui::component::input::{Input, InputEvent, InputState};
 use gpui::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyWindowHandle, App, AppContext as _, Context, Entity, Focusable as _,
+    AnyWindowHandle, App, AppContext as _, Context, Entity, Focusable as _, FontWeight,
     InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
     ParentElement as _, QuitMode, Render, ScrollHandle, StatefulInteractiveElement as _,
     Styled as _, Window, WindowOptions, div, point, px,
@@ -30,7 +30,7 @@ use gpui::{
 fn search_width_for(viewport: f32, progress: f32) -> f32 {
     let nav_budget = (viewport - 436.).max(140.);
     let closed = (viewport * 0.14)
-        .clamp(130., 300.)
+        .clamp(130., 280.)
         .min(nav_budget.max(110.));
     let open = (viewport * 0.28).clamp(240., 640.).min(nav_budget);
     closed + (open - closed) * progress
@@ -53,30 +53,22 @@ fn search_dropdown_width(window: &Window, progress: f32) -> f32 {
 const SEARCH_LIMIT: usize = 20;
 const SEARCH_ROW_HEIGHT: f32 = 60.0;
 const SEARCH_MAX_HEIGHT: f32 = 400.0;
-const HEADER_PADDING: f32 = 12.0;
-/// Side of the settings button's square box.
-const SETTINGS_BOX: f32 = 34.0;
-/// The settings button after the search bar, with the gap before it.
-const SETTINGS_SLOT: f32 = SETTINGS_BOX + HEADER_GAP;
-
-/// Space right of the settings button.
-///
-/// The gear's glyph sits 1 px right of its box center. This space puts the
-/// glyph as far from the window edge as from the hairline above and the page
-/// below, so the gear sits centered in a square at the corner.
-fn drag_space(nav: f32) -> f32 {
-    (nav + crate::tokens::PANEL_INSET) / 2.0 - SETTINGS_BOX / 2.0 - 1.0
-}
 const HEADER_GAP: f32 = 10.0;
 const SEARCH_PADDING: f32 = 8.0;
 /// Height of the bar under the search results with the count and actions.
 const SEARCH_FOOTER: f32 = 40.0;
-/// Extra height the search field gains upward while its results are open.
-const SEARCH_OPEN_GROWTH: f32 = 6.0;
+/// Extra height the search field gains while its results are open.
+const SEARCH_OPEN_GROWTH: f32 = 4.0;
 
-/// A short reveal keeps navigation responsive while artwork resolves.
-const ROUTE_REVEAL: Duration = Duration::from_millis(160);
-const ROUTE_REVEAL_OPACITY: f32 = 0.16;
+/// Uniform height shared by the nav track, search field, and settings button.
+fn nav_control_height(nav: f32) -> f32 {
+    (nav - 16.0).clamp(32.0, 38.0).round()
+}
+
+/// Horizontal inset for the navbar.
+fn nav_padding_x(compact: bool) -> f32 {
+    if compact { 8.0 } else { 12.0 }
+}
 
 struct SearchMatches {
     query: String,
@@ -97,7 +89,7 @@ use crate::{
     shortcuts,
     store::{LaunchInbox, Store, StoreEvent},
     theme::{self, palette},
-    tokens::CAPTION,
+    tokens::{CAPTION, RADIUS_ROW},
     views::{
         AlbumsView, ArtistsView, ComposersView, FavoritesView, FoldersView, GenresView, HealthView,
         HomePage, LibraryPage, LyricsView, PlaylistsView, StatsView, YearsView,
@@ -126,7 +118,6 @@ pub struct AppView {
     /// Whether the user is currently dragging the lyrics panel's left resize edge.
     lyrics_dragging: bool,
     route: Route,
-    route_changed_at: Option<Instant>,
     shortcut_focus: gpui::FocusHandle,
     search: Entity<InputState>,
     search_open: bool,
@@ -242,7 +233,6 @@ impl AppView {
             lyrics,
             lyrics_dragging: false,
             route: Route::Home,
-            route_changed_at: None,
             search,
             search_open: false,
             nav_press: false,
@@ -449,6 +439,17 @@ impl AppView {
         let progress = self.search_progress();
         let metrics = crate::layout::LayoutMetrics::current(window, &self.store.read(cx).config);
         let compact = f32::from(crate::layout::viewport(window).width) < 900. * metrics.scale;
+        let control_h = nav_control_height(metrics.nav);
+        let pad_x = nav_padding_x(compact);
+        let nav_gap = if compact { 6.0 } else { HEADER_GAP };
+        let search_shortcut = (!compact && progress == 0.0)
+            .then(|| {
+                let keymap = self.store.read(cx).keymap();
+                keymap
+                    .binding(Action::Search)
+                    .map(|stroke| stroke.label(keymap.platform()))
+            })
+            .flatten();
         let bar = div()
             .id("nav-row")
             .cursor_default()
@@ -478,18 +479,18 @@ impl AppView {
             .on_double_click(|_, window, _| window.zoom_window())
             .flex()
             .items_center()
-            .gap(px(if compact { 6.0 } else { HEADER_GAP }))
+            .gap(px(nav_gap))
             // The page below starts a panel inset under the bar, so the same
             // inset on top keeps the gaps above and below the controls even.
             .pt(px(crate::tokens::PANEL_INSET))
-            .pl(px(if compact { 8.0 } else { HEADER_PADDING }))
-            .pr(px(drag_space(metrics.nav)))
+            .px(px(pad_x))
             .child(
                 div()
+                    .h(px(control_h))
                     .flex()
                     .flex_none()
                     .items_center()
-                    .gap(px(if compact { 2. } else { 6. }))
+                    .gap(px(if compact { 2. } else { 4. }))
                     .children(top_nav::LINKS.into_iter().map(|(label, route)| {
                         let selected = top_nav::is_link_active(self.router.read(cx).route, route);
                         let router = self.router.clone();
@@ -499,13 +500,25 @@ impl AppView {
                                 window.prevent_default()
                             })
                             .on_double_click(|_, _, cx| cx.stop_propagation())
-                            .rounded(px(8.))
-                            .px(px(if compact { 5. } else { 12. }))
-                            .py(px(6.))
-                            .text_size(px(metrics.text.min(if compact { 13. } else { 18. })))
-                            .text_color(if selected { palette.fg } else { palette.fg2 })
-                            .when(selected, |d| d.bg(palette.bg3))
-                            .hover(move |d| d.bg(palette.bg3))
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .rounded(px(RADIUS_ROW))
+                            .px(px(if compact { 7. } else { 12. }))
+                            .text_size(px(metrics.text.min(if compact { 13. } else { 15. })))
+                            .font_weight(FontWeight::MEDIUM)
+                            .when(selected, |d| {
+                                d.bg(palette.bg3)
+                                    .border_1()
+                                    .border_color(palette.line)
+                                    .text_color(palette.fg)
+                            })
+                            .when(!selected, |d| {
+                                d.border_1()
+                                    .border_color(gpui::transparent_black())
+                                    .text_color(palette.fg2)
+                                    .hover(move |d| d.bg(palette.bg2).text_color(palette.fg))
+                            })
                             .cursor_pointer()
                             .child(label)
                             .on_click(move |_, _, cx| router.update(cx, |r, cx| r.go(route, cx)))
@@ -585,7 +598,7 @@ impl AppView {
                     .flex()
                     .items_center()
                     .gap(px(8.0))
-                    .px(px(14.0))
+                    .px(px(12.0))
                     .w(px(search_width(window, progress)))
                     .min_w(px(0.0))
                     .max_w(px(search_width(window, progress) - 12. * progress))
@@ -593,22 +606,33 @@ impl AppView {
                     // Right-aligned, just before the settings button. The auto
                     // margin comes after `mx` so it wins the left margin.
                     .ml_auto()
-                    // Grows as the results open. The bar centers it, so half
-                    // the growth lands below the bar, and the dropdown follows.
-                    .h(px(metrics.nav - 8. + SEARCH_OPEN_GROWTH * progress))
+                    // Matches the nav track and settings button height, growing
+                    // slightly as the results open.
+                    .h(px(control_h + SEARCH_OPEN_GROWTH * progress))
                     // The bottom corners square off as the results open, so
                     // the border runs straight down into the dropdown's.
-                    .rounded_t(px((metrics.nav - 8.) / 2.))
-                    .rounded_b(px((metrics.nav - 8.) / 2. * (1. - progress)))
-                    // The fill matches the navigation bar, so the grey border
-                    // and text are all that mark the field against it.
-                    .bg(palette.bg)
+                    .rounded_t(px(RADIUS_ROW))
+                    .rounded_b(px(RADIUS_ROW * (1. - progress)))
+                    .bg(palette.bg2)
                     .border_1()
-                    .border_color(palette.line)
+                    .border_color(if self.search_open {
+                        palette.fg3
+                    } else {
+                        palette.line
+                    })
+                    .hover(move |style| style.bg(palette.bg3.alpha(0.7)))
+                    .text_size(px(metrics.text.min(if compact { 13. } else { 15. })))
                     .text_color(palette.fg2)
+                    .child(icon(
+                        Icon::Search,
+                        15.0,
+                        if self.search_open {
+                            palette.fg2
+                        } else {
+                            palette.fg3
+                        },
+                    ))
                     .child(
-                        // The pill owns the padding, so the text starts as far from
-                        // the left edge as the search glyph sits from the right.
                         Input::new(&self.search)
                             .appearance(false)
                             .px_0()
@@ -616,35 +640,42 @@ impl AppView {
                             .h_full()
                             .aria_label("Search your library"),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .gap(px(8.0 * progress))
-                            .when(progress > 0.0, |actions| {
-                                actions.child(
-                                    div()
-                                        .id("close-search")
-                                        .w(px(28.0 * progress))
-                                        .h(px(28.0))
-                                        .flex_none()
-                                        .overflow_hidden()
-                                        .opacity(progress)
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .rounded_full()
-                                        .cursor_pointer()
-                                        .hover(|style| style.bg(palette.fg.alpha(0.08)))
-                                        .child(icon(Icon::Close, 16.0, palette.fg2))
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.dismiss_search(window, cx);
-                                        })),
-                                )
-                            })
-                            .child(icon(Icon::Search, 16.0, palette.fg2)),
-                    ),
+                    .when_some(search_shortcut, |field, shortcut| {
+                        field.child(
+                            div()
+                                .flex_none()
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(5.0))
+                                .bg(palette.bg3.alpha(0.75))
+                                .border_1()
+                                .border_color(palette.line.alpha(0.7))
+                                .text_size(px(11.0))
+                                .text_color(palette.fg3)
+                                .child(shortcut),
+                        )
+                    })
+                    .when(progress > 0.0, |field| {
+                        field.child(
+                            div()
+                                .id("close-search")
+                                .w(px(24.0 * progress))
+                                .h(px(24.0))
+                                .flex_none()
+                                .overflow_hidden()
+                                .opacity(progress)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(6.0))
+                                .cursor_pointer()
+                                .hover(|style| style.bg(palette.fg.alpha(0.08)))
+                                .child(icon(Icon::Close, 14.0, palette.fg2))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.dismiss_search(window, cx);
+                                })),
+                        )
+                    }),
             )
             .child({
                 let selected = self.router.read(cx).route == Route::Settings;
@@ -656,13 +687,19 @@ impl AppView {
                     .flex_none()
                     .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                     .on_double_click(|_, _, cx| cx.stop_propagation())
-                    .size(px(SETTINGS_BOX))
+                    .size(px(control_h))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded(px(8.))
-                    .when(selected, |d| d.bg(palette.bg3))
-                    .hover(move |d| d.bg(palette.bg3))
+                    .rounded(px(RADIUS_ROW))
+                    .border_1()
+                    .when(selected, |d| {
+                        d.bg(palette.bg3).border_color(palette.line)
+                    })
+                    .when(!selected, |d| {
+                        d.border_color(gpui::transparent_black())
+                            .hover(move |d| d.bg(palette.bg2))
+                    })
                     .cursor_pointer()
                     .child(crate::assets::icon(
                         crate::assets::Icon::Settings,
@@ -705,7 +742,14 @@ impl AppView {
         let palette = palette(cx);
         let indices = Arc::clone(&matches.tracks);
         let library = Arc::clone(&store.library);
-        let nav = crate::layout::LayoutMetrics::current(window, &store.config).nav;
+        let metrics = crate::layout::LayoutMetrics::current(window, &store.config);
+        let nav = metrics.nav;
+        let compact = f32::from(crate::layout::viewport(window).width) < 900. * metrics.scale;
+        let control_h = nav_control_height(nav);
+        let pad_x = nav_padding_x(compact);
+        let nav_gap = if compact { 6.0 } else { HEADER_GAP };
+        let search_bottom = crate::tokens::PANEL_INSET
+            + (nav - crate::tokens::PANEL_INSET + control_h + SEARCH_OPEN_GROWTH * progress) / 2.0;
         let height = self.search_height(window, cx);
         let pill_w = search_width(window, progress) - 12. * progress;
         let dropdown_w = search_dropdown_width(window, progress);
@@ -776,21 +820,19 @@ impl AppView {
             div()
                 .id("search-results")
                 .absolute()
-                // The closed pill's bottom edge is the bar's, and half its
-                // open growth falls below it; the results start just under
-                // its border, which stays as the divider.
-                .top(px(nav + SEARCH_OPEN_GROWTH / 2. * progress))
+                // Starts flush against the bottom border of the search field.
+                .top(px(search_bottom))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                // Hangs from the open pill: same right inset and width, so the
-                // side borders line up with the pill's.
-                .right(px(drag_space(nav) + SETTINGS_SLOT + 6. * progress))
+                // Hangs from the open search field: same right inset and width,
+                // so the side borders line up cleanly.
+                .right(px(pad_x + control_h + nav_gap + 6. * progress))
                 .w(px(dropdown_w))
                 .h(px((height + SEARCH_FOOTER) * progress))
                 .opacity(progress)
                 .overflow_hidden()
-                .rounded_b(px(16.0))
-                .when(extends_left, |drop| drop.rounded_tl(px(12.0)))
-                .bg(palette.bg)
+                .rounded_b(px(RADIUS_ROW))
+                .when(extends_left, |drop| drop.rounded_tl(px(RADIUS_ROW)))
+                .bg(palette.bg2)
                 .border_1()
                 .when(!extends_left, |drop| drop.border_t_0())
                 .border_color(palette.line)
@@ -1061,24 +1103,7 @@ impl Render for AppView {
         self.update_search(window, cx);
         let palette = palette(cx);
         let route = self.router.read(cx).route;
-        if route != self.route {
-            // Only a new page fades in. Routes on the same page, such as one
-            // album after another in the albums dock, update it in place.
-            if page_for_route(route) != page_for_route(self.route) {
-                self.route_changed_at = (!cx.reduce_motion()).then(Instant::now);
-            }
-            self.route = route;
-        }
-        let mut reveal_opacity = 0.0;
-        if let Some(started) = self.route_changed_at {
-            let progress = started.elapsed().as_secs_f32() / ROUTE_REVEAL.as_secs_f32();
-            if progress < 1.0 && !cx.reduce_motion() {
-                reveal_opacity = ROUTE_REVEAL_OPACITY * (1.0 - progress).powi(3);
-                window.request_animation_frame();
-            } else {
-                self.route_changed_at = None;
-            }
-        }
+        self.route = route;
         let scroll = self.router.read(cx).scroll.clone();
         scroll.clear();
         let inset = crate::tokens::PANEL_INSET;
@@ -1232,13 +1257,7 @@ impl Render for AppView {
                                                             .viewport_from_layout()
                                                             .mode(ScrollbarMode::Always),
                                                     ),
-                                            )
-                                            .children((reveal_opacity > 0.).then(|| {
-                                                div()
-                                                    .absolute()
-                                                    .inset_0()
-                                                    .bg(palette.bg.alpha(reveal_opacity))
-                                            })),
+                                            ),
                                     )
                                     .children(self.side_panel(window, cx)),
                             )
@@ -1262,12 +1281,13 @@ const MIN_WIDTH: f32 = 720.0;
 const MIN_HEIGHT: f32 = 520.0;
 
 /// The font weights the interface draws with.
-fn interface_weights() -> [gpui::FontWeight; 4] {
+fn interface_weights() -> [gpui::FontWeight; 5] {
     [
         gpui::FontWeight::NORMAL,
         gpui::FontWeight::MEDIUM,
         gpui::FontWeight::SEMIBOLD,
         gpui::FontWeight::BOLD,
+        gpui::FontWeight::EXTRA_BOLD,
     ]
 }
 

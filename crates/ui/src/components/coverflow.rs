@@ -871,7 +871,6 @@ impl Render for Coverflow {
             let radius = RADIUS * scale;
             let store = self.store.clone();
             let router = self.router.clone();
-            let menu_library = Arc::clone(&library);
             let play_tracks: Arc<[usize]> = library.albums[index].tracks.clone().into();
             let play_store = self.store.clone();
             let play_edge = (geometry.size * 0.15).clamp(28.0, 40.0).round();
@@ -921,8 +920,9 @@ impl Render for Coverflow {
                             .opacity(shade),
                     )
                 })
-                .context_menu(move |popup, _, _| {
-                    album_menu(popup, &store, &router, &menu_library, AlbumId(index))
+                .context_menu(move |popup, _, cx| {
+                    let library = Arc::clone(&store.read(cx).library);
+                    album_menu(popup, &store, &router, &library, AlbumId(index))
                 });
             stage = stage.child(cover_element);
         }

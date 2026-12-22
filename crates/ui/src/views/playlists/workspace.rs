@@ -113,7 +113,17 @@ impl PlaylistsView {
             - crate::layout::side_panel_width(window, router);
         let route = self.shown_route(cx);
         if self.last_route != Some(route) {
-            self.table.reset(cx);
+            let next_scroll = self
+                .route_scrolls
+                .remove(&route)
+                .unwrap_or_else(UniformListScrollHandle::new);
+            let prev_scroll = self.table.swap_scroll(next_scroll, cx);
+            if let Some(prev) = self.last_route {
+                if self.route_scrolls.len() >= 32 {
+                    self.route_scrolls.clear();
+                }
+                self.route_scrolls.insert(prev, prev_scroll);
+            }
             self.last_route = Some(route);
         }
         // The app draws the directory column to the left, outside this view.
@@ -210,7 +220,6 @@ impl PlaylistsView {
                 track.and_then(|i| track_cover(&library, i, Quality::fit(40., window), window, cx));
             let store = self.store.clone();
             let router = self.router.clone();
-            let lib = Arc::clone(&library);
             rows = rows.child(
                 self.entry(
                     p,
@@ -221,12 +230,15 @@ impl PlaylistsView {
                     tile(p, art, &summary.name, 40.),
                 )
                 .context_menu(move |menu, _, cx| {
-                    let tracks = store
-                        .read(cx)
-                        .playlist_entries(id)
-                        .into_iter()
-                        .map(|(i, _)| i)
-                        .collect();
+                    let (lib, tracks) = {
+                        let s = store.read(cx);
+                        let tracks = s
+                            .playlist_entries(id)
+                            .into_iter()
+                            .map(|(i, _)| i)
+                            .collect();
+                        (Arc::clone(&s.library), tracks)
+                    };
                     cards::playlist_card_menu(menu, &store, &router, &lib, &summary, &tracks)
                 }),
             );
@@ -247,7 +259,6 @@ impl PlaylistsView {
         for item in smart {
             let store = self.store.clone();
             let router = self.router.clone();
-            let lib = Arc::clone(&library);
             rows = rows.child(
                 self.entry(
                     p,
@@ -258,10 +269,13 @@ impl PlaylistsView {
                     cover_with(None, Icon::Smart, 40., RADIUS_THUMB, &p),
                 )
                 .context_menu(move |menu, _, cx| {
-                    let tracks = store
-                        .read(cx)
-                        .evaluate_smart(&item.definition, item.id.unsigned_abs().wrapping_add(1))
-                        .into();
+                    let (lib, tracks) = {
+                        let s = store.read(cx);
+                        let tracks = s
+                            .evaluate_smart(&item.definition, item.id.unsigned_abs().wrapping_add(1))
+                            .into();
+                        (Arc::clone(&s.library), tracks)
+                    };
                     cards::smart_card_menu(menu, &store, &router, &lib, &item, &tracks)
                 }),
             );

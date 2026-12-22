@@ -265,12 +265,12 @@ impl Render for QueuePanel {
                     })
                     .when(upcoming == 0, |button| button.opacity(0.5)),
             );
-        let library = Arc::clone(&store.library);
         let tracks: Arc<[TrackId]> = queue.tracks().into();
         let (store, router) = (self.store.clone(), self.router.clone());
         let panel = cx.entity();
         let count = items.len();
         let list = uniform_list("queue-list", count, move |range, window, cx| {
+            let library = Arc::clone(&store.read(cx).library);
             range
                 .map(|row| {
                     let context = RowContext {

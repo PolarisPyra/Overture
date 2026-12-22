@@ -8,8 +8,8 @@ use std::{
 };
 
 use gpui::{
-    AnyElement, App, Context, Entity, IntoElement, ParentElement as _, Render, ScrollHandle,
-    SharedString, StatefulInteractiveElement as _, Styled as _, UniformListScrollHandle, Window,
+    AnyElement, App, Context, Entity, IntoElement, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, UniformListScrollHandle, Window,
     component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem},
     div, px, uniform_list,
 };
@@ -29,11 +29,11 @@ use crate::{
     views::{
         mixes::mosaic,
         page::{
-            CARD_BLEED, CollectionCard, Grid, Hero, action_bar, album_grid_cards, albums,
-            albums_of_tracks, back_link, collection_art_edge, collection_card, compact_hero,
-            count_label, direction_button, empty_state, grid_all, grid_row, header, hero_mosaic,
-            icon_pill, list_scroll_area_bleed, page_frame, play_actions, scroll_area,
-            sort_dropdown, tab_bar, total_duration,
+            CARD_BLEED, CollectionCard, Grid, Hero, action_bar, albums, albums_of_tracks,
+            back_link, collection_art_edge, collection_card, compact_hero, count_label,
+            direction_button, empty_state, grid_row, header, hero_mosaic, icon_pill,
+            list_scroll_area_bleed, page_frame, play_actions, sort_dropdown, tab_bar,
+            total_duration, virtual_album_grid,
         },
         track_table::{TrackSource, TrackTable},
     },
@@ -83,7 +83,7 @@ struct DetailCache {
     revision: u64,
     name: Name,
     tracks: Arc<[usize]>,
-    albums: Vec<usize>,
+    albums: Arc<[usize]>,
 }
 
 /// The Genres directory (`Route::Genres`) and Genre detail (`Route::Genre`).
@@ -93,7 +93,7 @@ pub struct GenresView {
     sort: GenreSort,
     descending: bool,
     grid_scroll: UniformListScrollHandle,
-    albums_scroll: ScrollHandle,
+    albums_scroll: UniformListScrollHandle,
     table: TrackTable,
     tab: GenreTab,
     last_genre: Option<Name>,
@@ -118,7 +118,7 @@ impl GenresView {
             sort: GenreSort::Name,
             descending: false,
             grid_scroll: UniformListScrollHandle::new(),
-            albums_scroll: ScrollHandle::new(),
+            albums_scroll: UniformListScrollHandle::new(),
             table: TrackTable::new(cx),
             tab: GenreTab::Songs,
             last_genre: None,
@@ -170,14 +170,14 @@ impl GenresView {
         store: &Store,
         id: Name,
         label: &str,
-    ) -> (Arc<[usize]>, Vec<usize>) {
+    ) -> (Arc<[usize]>, Arc<[usize]>) {
         let fresh = self
             .detail
             .as_ref()
             .is_some_and(|cache| cache.revision == store.revision && cache.name == id);
         if !fresh {
             let tracks: Arc<[usize]> = browse::tracks_in_genre(&store.library, label).into();
-            let albums = albums_of_tracks(&store.library, &tracks);
+            let albums: Arc<[usize]> = albums_of_tracks(&store.library, &tracks).into();
             self.detail = Some(DetailCache {
                 revision: store.revision,
                 name: id,
@@ -186,12 +186,11 @@ impl GenresView {
             });
         }
         let cache = self.detail.as_ref().expect("genre detail just populated");
-        (Arc::clone(&cache.tracks), cache.albums.clone())
+        (Arc::clone(&cache.tracks), Arc::clone(&cache.albums))
     }
 
     fn render_directory(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let state = self.store.read(cx);
-        let library = Arc::clone(&state.library);
         let loading = state.loading_library || state.scan.is_some();
         let entries = self.ensure_directory(state);
         let palette = palette(cx);
@@ -268,6 +267,7 @@ impl GenresView {
             .child(list_scroll_area_bleed(
                 CARD_BLEED,
                 uniform_list("genres-grid", grid.rows(count), move |range, window, cx| {
+                    let library = Arc::clone(&store.read(cx).library);
                     let palette = crate::theme::palette(cx);
                     range
                         .map(|row| {
@@ -309,7 +309,7 @@ impl GenresView {
         if self.last_genre != Some(id) {
             self.last_genre = Some(id);
             self.tab = GenreTab::Songs;
-            self.albums_scroll = ScrollHandle::new();
+            self.albums_scroll = UniformListScrollHandle::new();
             self.table.reset(cx);
         }
 
@@ -404,23 +404,17 @@ impl GenresView {
                     config.album_columns,
                     crate::layout::LayoutMetrics::current(window, config),
                 );
-                let cards = album_grid_cards(
+                virtual_album_grid(
+                    "genre-albums-grid",
                     "genre-album",
-                    &library,
-                    &genre_albums,
-                    grid.card,
+                    genre_albums,
+                    grid,
                     |entry| SharedString::from(Arc::clone(&entry.artist)),
+                    &self.albums_scroll,
                     &self.store,
                     &self.router,
-                    window,
                     cx,
-                );
-                scroll_area(
-                    "genre-albums-scroll",
-                    self.router.read(cx).scroll.bind(&self.albums_scroll),
-                    grid_all(cards),
                 )
-                .into_any_element()
             }
         };
 

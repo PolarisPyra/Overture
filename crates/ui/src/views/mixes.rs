@@ -2,14 +2,18 @@
 
 // Rust guideline compliant 2026-10-09
 
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 
 use gpui::{
-    AnyElement, App, AppContext as _, Entity, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
-    px,
+    AnyElement, App, AppContext as _, AsyncApp, Entity, FontWeight, InteractiveElement as _,
+    IntoElement, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
+    WeakEntity, Window, div, px,
 };
-use overture_library::{Library, mixes::Mix};
+use overture_library::{
+    Database, Library, TrackId, browse,
+    mixes::{self, Mix, MixOptions},
+};
+use overture_system::database_file;
 
 use crate::{
     assets::{Icon, icon},
@@ -87,27 +91,91 @@ fn distinct_albums(
     albums
 }
 
-/// Today's mixes, computed once per day and library revision.
+/// Today's mixes, computed off the UI thread once per day and library revision.
 struct MixCache {
     key: (u64, i64),
+    pending: Option<(u64, i64)>,
     mixes: Arc<[Mix]>,
+}
+
+/// How far back daily mixes look into play history.
+const MIX_HISTORY_DAYS: i64 = 90;
+
+/// Computes today's daily mixes off the UI thread from SQLite history and `library`.
+fn compute_daily_mixes(library: &Library, count: usize, stamp: i64) -> Vec<Mix> {
+    let options = MixOptions {
+        seed: u64::try_from(stamp.div_euclid(DAY)).unwrap_or_default(),
+        now: stamp,
+        ..MixOptions::default()
+    };
+    let history = Database::open(&database_file())
+        .ok()
+        .and_then(|db| db.plays(stamp - MIX_HISTORY_DAYS * DAY, stamp + 1).ok())
+        .unwrap_or_default();
+    let daily = mixes::daily_mixes(library, &history, count, &options);
+    if !daily.is_empty() {
+        return daily;
+    }
+    let mut genres = browse::genres(library);
+    genres.sort_by(|left, right| right.track_count.cmp(&left.track_count));
+    let mut used = HashSet::new();
+    genres
+        .into_iter()
+        .take(count)
+        .filter_map(|genre| {
+            let tracks: Vec<TrackId> = mixes::genre_mix(library, &genre.name, &options)
+                .into_iter()
+                .filter(|id| used.insert(*id))
+                .collect();
+            (!tracks.is_empty()).then(|| Mix {
+                name: format!("{} Mix", genre.name),
+                genre: Some(Arc::clone(&genre.name)),
+                artists: Vec::new(),
+                tracks,
+            })
+        })
+        .collect()
 }
 
 /// Mix cards for Home, or `None` when the library cannot make any.
 pub fn shelf(store: &Entity<Store>, window: &mut Window, cx: &mut App) -> Option<Vec<AnyElement>> {
     let cache = window.use_keyed_state("home-mixes", cx, |_, _| MixCache {
         key: (0, -1),
+        pending: None,
         mixes: Arc::from([]),
     });
     let state = store.read(cx);
-    let key = (state.revision, now().div_euclid(DAY));
+    let stamp = now();
+    let key = (state.revision, stamp.div_euclid(DAY));
     let library = Arc::clone(&state.library);
-    if cache.read(cx).key != key && !state.loading_library {
-        let mixes: Arc<[Mix]> = state.daily_mixes(MIX_COUNT).into();
+    let loading = state.loading_library;
+    let should_load = {
+        let current = cache.read(cx);
+        !loading && current.key != key && current.pending != Some(key)
+    };
+    if should_load {
         cache.update(cx, |cache, _| {
-            cache.key = key;
-            cache.mixes = mixes;
+            cache.pending = Some(key);
         });
+        let bg_library = Arc::clone(&library);
+        let task = cx
+            .background_executor()
+            .spawn(async move { compute_daily_mixes(&bg_library, MIX_COUNT, stamp) });
+        let weak_cache: WeakEntity<MixCache> = cache.downgrade();
+        let window_handle = window.window_handle();
+        cx.spawn(async move |cx: &mut AsyncApp| {
+            let computed: Arc<[Mix]> = task.await.into();
+            let _ = weak_cache.update(cx, |cache, cx| {
+                if cache.pending == Some(key) {
+                    cache.pending = None;
+                }
+                cache.key = key;
+                cache.mixes = computed;
+                cx.notify();
+            });
+            let _ = window_handle.update(cx, |_, window, _| window.refresh());
+        })
+        .detach();
     }
     let mixes = Arc::clone(&cache.read(cx).mixes);
     if mixes.is_empty() {

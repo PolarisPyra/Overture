@@ -10,9 +10,9 @@ use std::{
 use gpui::{
     AnyElement, App, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, ScrollHandle, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Window,
+    Styled as _, UniformListScrollHandle, Window,
     component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem},
-    div, px,
+    div, px, uniform_list,
 };
 use overture_library::{
     Library,
@@ -30,11 +30,11 @@ use crate::{
     nav::{Route, Router},
     store::Store,
     theme::{Palette, palette},
-    tokens::{ICON_SMALL, RADIUS_ROW, RADIUS_THUMB, TEXT, TEXT_SMALL},
+    tokens::{ICON_SMALL, PAGE_BOTTOM, RADIUS_ROW, RADIUS_THUMB, TEXT, TEXT_SMALL},
     views::{
         page::{
-            ROW_BLEED, count_label, empty_state, header, icon_pill, page_frame, play_actions,
-            playback_menu, scroll_area, tab_bar, track_ids,
+            ROW_BLEED, count_label, empty_state, header, icon_pill, list_scroll_area_bleed,
+            page_frame, play_actions, playback_menu, scroll_area, tab_bar, track_ids,
         },
         track_table::{TrackSource, TrackTable},
     },
@@ -55,7 +55,7 @@ enum FolderTab {
 /// Cached folder tree for the current library revision.
 struct TreeCache {
     revision: u64,
-    root: Option<FolderNode>,
+    root: Option<Arc<FolderNode>>,
 }
 
 /// The Folders browser (`Route::Folders` and `Route::Folder`).
@@ -63,6 +63,7 @@ pub struct FoldersView {
     store: Entity<Store>,
     router: Entity<Router>,
     browse_scroll: ScrollHandle,
+    folders_list: UniformListScrollHandle,
     table: TrackTable,
     tab: FolderTab,
     last_path: Option<PathBuf>,
@@ -84,6 +85,7 @@ impl FoldersView {
             store,
             router,
             browse_scroll: ScrollHandle::new(),
+            folders_list: UniformListScrollHandle::new(),
             table: TrackTable::new(cx),
             tab: FolderTab::Browse,
             last_path: None,
@@ -91,7 +93,7 @@ impl FoldersView {
         }
     }
 
-    fn ensure_tree(&mut self, store: &Store) -> Option<&FolderNode> {
+    fn ensure_tree(&mut self, store: &Store) -> Option<Arc<FolderNode>> {
         let fresh = self
             .tree
             .as_ref()
@@ -99,10 +101,10 @@ impl FoldersView {
         if !fresh {
             self.tree = Some(TreeCache {
                 revision: store.revision,
-                root: browse::folder_tree(&store.library),
+                root: browse::folder_tree(&store.library).map(Arc::new),
             });
         }
-        self.tree.as_ref().and_then(|cache| cache.root.as_ref())
+        self.tree.as_ref().and_then(|cache| cache.root.clone())
     }
 }
 
@@ -116,7 +118,7 @@ impl Render for FoldersView {
         };
         let state = self.store.read(cx);
         let library = Arc::clone(&state.library);
-        let root_opt = self.ensure_tree(state).cloned();
+        let root_opt = self.ensure_tree(state);
 
         let Some(root) = root_opt else {
             return page_frame(window)
@@ -138,6 +140,7 @@ impl Render for FoldersView {
             self.last_path = Some(current_path.clone());
             self.tab = FolderTab::Browse;
             self.browse_scroll = ScrollHandle::new();
+            self.folders_list = UniformListScrollHandle::new();
             self.table.reset(cx);
         }
 
@@ -232,26 +235,58 @@ impl Render for FoldersView {
                     )
                 }
                 FolderTab::Browse => {
-                    let folder_rows: Vec<AnyElement> = current
-                        .children
-                        .iter()
-                        .enumerate()
-                        .map(|(index, child)| {
-                            folder_row(
-                                &library,
-                                index,
-                                child,
-                                &self.store,
-                                &self.router,
-                                &palette,
-                                window,
-                                cx,
-                            )
-                        })
-                        .collect();
+                    if current.tracks.is_empty() {
+                        let children: Arc<[FolderNode]> = current.children.clone().into();
+                        let count = children.len();
+                        let store = self.store.clone();
+                        let router = self.router.clone();
+                        list_scroll_area_bleed(
+                            ROW_BLEED,
+                            uniform_list("folder-browse-list", count, move |range, window, cx| {
+                                let library = Arc::clone(&store.read(cx).library);
+                                let palette = crate::theme::palette(cx);
+                                range
+                                    .map(|index| {
+                                        folder_row(
+                                            &library,
+                                            index,
+                                            &children[index],
+                                            false,
+                                            &store,
+                                            &router,
+                                            &palette,
+                                            window,
+                                            cx,
+                                        )
+                                    })
+                                    .collect()
+                            })
+                            .track_scroll(self.router.read(cx).scroll.bind(&self.folders_list))
+                            .size_full()
+                            .pb(px(PAGE_BOTTOM)),
+                        )
+                        .into_any_element()
+                    } else {
+                        let folder_rows: Vec<AnyElement> = current
+                            .children
+                            .iter()
+                            .enumerate()
+                            .map(|(index, child)| {
+                                folder_row(
+                                    &library,
+                                    index,
+                                    child,
+                                    true,
+                                    &self.store,
+                                    &self.router,
+                                    &palette,
+                                    window,
+                                    cx,
+                                )
+                            })
+                            .collect();
 
-                    let direct_tracks: Arc<[usize]> = current.tracks.clone().into();
-                    let direct_rows = (!direct_tracks.is_empty()).then(|| {
+                        let direct_tracks: Arc<[usize]> = current.tracks.clone().into();
                         let rows = Rows::new(
                             "folder-direct",
                             Arc::clone(&direct_tracks),
@@ -260,27 +295,27 @@ impl Render for FoldersView {
                             &self.router,
                             cx,
                         );
-                        rows.render(0..rows.len(), window, cx)
-                    });
+                        let elements = rows.render(0..rows.len(), window, cx);
 
-                    scroll_area(
-                        "folder-browse-scroll",
-                        self.router.read(cx).scroll.bind(&self.browse_scroll),
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(22.0))
-                            .child(div().flex().flex_col().children(folder_rows))
-                            .children(direct_rows.map(|elements| {
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(10.0))
-                                    .child(h2("Songs in this folder"))
-                                    .child(div().flex().flex_col().children(elements))
-                            })),
-                    )
-                    .into_any_element()
+                        scroll_area(
+                            "folder-browse-scroll",
+                            self.router.read(cx).scroll.bind(&self.browse_scroll),
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(22.0))
+                                .child(div().flex().flex_col().children(folder_rows))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(10.0))
+                                        .child(h2("Songs in this folder"))
+                                        .child(div().flex().flex_col().children(elements)),
+                                ),
+                        )
+                        .into_any_element()
+                    }
                 }
             };
 
@@ -375,9 +410,10 @@ fn render_breadcrumbs(
     reason = "a folder row needs its library, node, handlers and frame"
 )]
 fn folder_row(
-    library: &Arc<Library>,
+    library: &Library,
     index: usize,
     node: &FolderNode,
+    bleed_margin: bool,
     store: &Entity<Store>,
     router: &Entity<Router>,
     palette: &Palette,
@@ -410,7 +446,6 @@ fn folder_row(
     let play_tracks = Arc::clone(&tracks);
     let menu_store = store.clone();
     let menu_router = router.clone();
-    let menu_library = Arc::clone(library);
     let menu_tracks = Arc::clone(&tracks);
     let menu_path = open_path.clone();
 
@@ -420,11 +455,11 @@ fn folder_row(
     }
     meta_parts.push(songs(node.total_tracks));
 
-    div()
-        .h(px(FOLDER_ROW_HEIGHT))
-        .mx(px(-ROW_BLEED))
-        .flex()
-        .items_center()
+    let mut outer = div().h(px(FOLDER_ROW_HEIGHT)).flex().items_center();
+    if bleed_margin {
+        outer = outer.mx(px(-ROW_BLEED));
+    }
+    outer
         .child(
             div()
                 .id(("folder-row", index))
@@ -443,12 +478,13 @@ fn folder_row(
                         router.go_named(Route::Folder, &open_path, cx);
                     });
                 })
-                .context_menu(move |popup, _, _| {
+                .context_menu(move |popup, _, cx| {
+                    let library = Arc::clone(&menu_store.read(cx).library);
                     folder_menu(
                         popup,
                         &menu_store,
                         &menu_router,
-                        &menu_library,
+                        &library,
                         &menu_path,
                         &menu_tracks,
                     )

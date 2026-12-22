@@ -10,7 +10,7 @@ use std::{
 use gpui::{
     AnyElement, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, ScrollHandle, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Window, div, px,
+    Styled as _, UniformListScrollHandle, Window, div, px,
 };
 use overture_library::{
     Library,
@@ -31,9 +31,9 @@ use crate::{
     views::{
         mixes::mosaic,
         page::{
-            Grid, Hero, album_grid_cards, albums, albums_of_tracks, back_link, compact_hero,
-            count_label, empty_state, grid_all, header, hero_mosaic, page_frame, play_actions,
-            scroll_area, segmented_pills, tab_bar, total_duration,
+            Grid, Hero, albums, albums_of_tracks, back_link, compact_hero, count_label,
+            empty_state, header, hero_mosaic, page_frame, play_actions, scroll_area,
+            segmented_pills, tab_bar, total_duration, virtual_album_grid,
         },
         track_table::{TrackSource, TrackTable},
     },
@@ -72,7 +72,7 @@ struct DetailCache {
     decade: u16,
     year: Option<u16>,
     tracks: Arc<[usize]>,
-    albums: Vec<usize>,
+    albums: Arc<[usize]>,
     available_years: Vec<(u16, usize)>,
 }
 
@@ -82,7 +82,7 @@ pub struct YearsView {
     router: Entity<Router>,
     newest_first: bool,
     overview_scroll: ScrollHandle,
-    albums_scroll: ScrollHandle,
+    albums_scroll: UniformListScrollHandle,
     table: TrackTable,
     tab: DecadeTab,
     last_decade: Option<u16>,
@@ -107,7 +107,7 @@ impl YearsView {
             router,
             newest_first: true,
             overview_scroll: ScrollHandle::new(),
-            albums_scroll: ScrollHandle::new(),
+            albums_scroll: UniformListScrollHandle::new(),
             table: TrackTable::new(cx),
             tab: DecadeTab::Albums,
             last_decade: None,
@@ -149,7 +149,7 @@ impl YearsView {
                 None => (decade, decade.saturating_add(9)),
             };
             let tracks: Arc<[usize]> = browse::tracks_in_years(&store.library, from, to).into();
-            let albums = albums_of_tracks(&store.library, &tracks);
+            let albums: Arc<[usize]> = albums_of_tracks(&store.library, &tracks).into();
             let available_years: Vec<(u16, usize)> = browse::years(&store.library)
                 .into_iter()
                 .filter(|&(y, _)| y >= decade && y <= decade.saturating_add(9))
@@ -274,7 +274,7 @@ impl YearsView {
                 self.selected_year = None;
             }
             self.tab = DecadeTab::Albums;
-            self.albums_scroll = ScrollHandle::new();
+            self.albums_scroll = UniformListScrollHandle::new();
             self.table.reset(cx);
         }
 
@@ -284,7 +284,7 @@ impl YearsView {
         let library = Arc::clone(&state.library);
         let detail = self.ensure_detail(state, decade, selected_year);
         let tracks = Arc::clone(&detail.tracks);
-        let decade_albums = detail.albums.clone();
+        let decade_albums = Arc::clone(&detail.albums);
         let mut available_years = detail.available_years.clone();
         if self.newest_first {
             available_years.reverse();
@@ -366,26 +366,20 @@ impl YearsView {
                         config.album_columns,
                         crate::layout::LayoutMetrics::current(window, config),
                     );
-                    let cards = album_grid_cards(
+                    virtual_album_grid(
+                        "decade-albums-grid",
                         "decade-album",
-                        &library,
-                        &decade_albums,
-                        grid.card,
+                        decade_albums,
+                        grid,
                         |entry| match entry.year {
                             Some(year) => format!("{} · {year}", entry.artist).into(),
                             None => entry.artist.to_string().into(),
                         },
+                        &self.albums_scroll,
                         &self.store,
                         &self.router,
-                        window,
                         cx,
-                    );
-                    scroll_area(
-                        "decade-albums-scroll",
-                        self.router.read(cx).scroll.bind(&self.albums_scroll),
-                        grid_all(cards),
                     )
-                    .into_any_element()
                 }
             }
         };

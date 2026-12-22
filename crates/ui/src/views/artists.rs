@@ -21,7 +21,7 @@ use crate::{
         rating,
         tracklist::{Rows, Style, long_duration, songs},
     },
-    covers::{Artwork, Quality, album_artwork, album_cover},
+    covers::{Artwork, Quality, album_artwork, album_cover, preload},
     layout::content_width,
     nav::{Route, Router},
     store::Store,
@@ -215,7 +215,6 @@ impl ArtistsView {
 
     fn render_directory(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let state = self.store.read(cx);
-        let library = Arc::clone(&state.library);
         let loading = state.loading_library || state.scan.is_some();
         let (order, track_counts) = self.ensure_directory(state);
         let palette = palette(cx);
@@ -299,7 +298,19 @@ impl ArtistsView {
                     "artists-grid",
                     grid.rows(count),
                     move |range, window, cx| {
+                        let library = Arc::clone(&store.read(cx).library);
                         let palette = crate::theme::palette(cx);
+                        let art_edge = (grid.card - 2.0 * CARD_BLEED).max(40.0);
+                        let quality = Quality::for_physical_edge(art_edge * window.scale_factor());
+                        let ahead_from = (range.end * grid.columns).min(order.len());
+                        let ahead_to = ((range.end + 2) * grid.columns).min(order.len());
+                        for &index in &order[ahead_from..ahead_to] {
+                            if let Some(album) =
+                                library.artists.get(index).and_then(|a| a.albums.first())
+                            {
+                                preload(&library, album.0, quality, cx);
+                            }
+                        }
                         range
                             .map(|row| {
                                 let from = row * grid.columns;
@@ -617,7 +628,7 @@ impl Render for ArtistsView {
     reason = "an artist card needs its library data, handlers and frame"
 )]
 fn artist_card(
-    library: &Arc<Library>,
+    library: &Library,
     index: usize,
     track_count: usize,
     width: f32,
@@ -628,11 +639,12 @@ fn artist_card(
     cx: &mut App,
 ) -> AnyElement {
     let artist = &library.artists[index];
+    let art_edge = (width - 2.0 * CARD_BLEED).max(40.0);
     let artwork = artist.albums.first().map_or(Artwork::Missing, |album| {
         album_artwork(
             library,
             album.0,
-            Quality::for_physical_edge(width * window.scale_factor()),
+            Quality::for_physical_edge(art_edge * window.scale_factor()),
             window,
             cx,
         )
@@ -649,7 +661,6 @@ fn artist_card(
     let play = store.clone();
     let menu_store = store.clone();
     let menu_router = router.clone();
-    let menu_library = Arc::clone(library);
     let name = Arc::clone(&artist.name);
     let subtitle = format!("{} · {}", albums(artist.albums.len()), songs(track_count));
 
@@ -678,12 +689,13 @@ fn artist_card(
         },
         palette,
     )
-    .context_menu(move |popup, _, _| {
+    .context_menu(move |popup, _, cx| {
+        let library = Arc::clone(&menu_store.read(cx).library);
         artist_menu(
             popup,
             &menu_store,
             &menu_router,
-            &menu_library,
+            &library,
             index,
             &name,
             &menu_tracks,

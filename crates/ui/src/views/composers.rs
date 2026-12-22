@@ -6,8 +6,8 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use gpui::{
     AnyElement, App, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, ScrollHandle, SharedString, StatefulInteractiveElement as _,
-    Styled as _, UniformListScrollHandle, Window,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    UniformListScrollHandle, Window,
     component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem},
     div, px, uniform_list,
 };
@@ -31,10 +31,9 @@ use crate::{
     tokens::{ICON_SMALL, PAGE_BOTTOM, RADIUS_ROW, RADIUS_THUMB, TEXT, TEXT_SMALL},
     views::{
         page::{
-            Grid, Hero, ROW_BLEED, album_grid_cards, albums, albums_of_tracks, back_link,
-            compact_hero, count_label, direction_button, empty_state, grid_all, header,
-            hero_mosaic, list_scroll_area_bleed, page_frame, play_actions, scroll_area,
-            sort_dropdown, tab_bar, total_duration,
+            Grid, Hero, ROW_BLEED, albums, albums_of_tracks, back_link, compact_hero, count_label,
+            direction_button, empty_state, header, hero_mosaic, list_scroll_area_bleed, page_frame,
+            play_actions, sort_dropdown, tab_bar, total_duration, virtual_album_grid,
         },
         track_table::{TrackSource, TrackTable},
     },
@@ -91,7 +90,7 @@ struct DetailCache {
     revision: u64,
     name: Name,
     tracks: Arc<[usize]>,
-    albums: Vec<usize>,
+    albums: Arc<[usize]>,
 }
 
 /// The Composers directory (`Route::Composers`) and Composer detail (`Route::Composer`).
@@ -101,7 +100,7 @@ pub struct ComposersView {
     sort: ComposerSort,
     descending: bool,
     list_scroll: UniformListScrollHandle,
-    albums_scroll: ScrollHandle,
+    albums_scroll: UniformListScrollHandle,
     table: TrackTable,
     tab: ComposerTab,
     last_composer: Option<Name>,
@@ -126,7 +125,7 @@ impl ComposersView {
             sort: ComposerSort::Name,
             descending: false,
             list_scroll: UniformListScrollHandle::new(),
-            albums_scroll: ScrollHandle::new(),
+            albums_scroll: UniformListScrollHandle::new(),
             table: TrackTable::new(cx),
             tab: ComposerTab::Songs,
             last_composer: None,
@@ -179,7 +178,7 @@ impl ComposersView {
         store: &Store,
         id: Name,
         label: &str,
-    ) -> (Arc<[usize]>, Vec<usize>) {
+    ) -> (Arc<[usize]>, Arc<[usize]>) {
         let fresh = self
             .detail
             .as_ref()
@@ -187,7 +186,7 @@ impl ComposersView {
         if !fresh {
             let tracks: Arc<[usize]> =
                 browse::tracks_by(&store.library, Role::Composer, label).into();
-            let albums = albums_of_tracks(&store.library, &tracks);
+            let albums: Arc<[usize]> = albums_of_tracks(&store.library, &tracks).into();
             self.detail = Some(DetailCache {
                 revision: store.revision,
                 name: id,
@@ -199,12 +198,11 @@ impl ComposersView {
             .detail
             .as_ref()
             .expect("composer detail just populated");
-        (Arc::clone(&cache.tracks), cache.albums.clone())
+        (Arc::clone(&cache.tracks), Arc::clone(&cache.albums))
     }
 
     fn render_directory(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let state = self.store.read(cx);
-        let library = Arc::clone(&state.library);
         let entries = self.ensure_directory(state);
         let palette = palette(cx);
 
@@ -266,6 +264,7 @@ impl ComposersView {
             .child(list_scroll_area_bleed(
                 ROW_BLEED,
                 uniform_list("composers-list", count, move |range, window, cx| {
+                    let library = Arc::clone(&store.read(cx).library);
                     let palette = crate::theme::palette(cx);
                     range
                         .map(|index| {
@@ -298,7 +297,7 @@ impl ComposersView {
         if self.last_composer != Some(id) {
             self.last_composer = Some(id);
             self.tab = ComposerTab::Songs;
-            self.albums_scroll = ScrollHandle::new();
+            self.albums_scroll = UniformListScrollHandle::new();
             self.table.reset(cx);
         }
 
@@ -385,23 +384,17 @@ impl ComposersView {
                     config.album_columns,
                     crate::layout::LayoutMetrics::current(window, config),
                 );
-                let cards = album_grid_cards(
+                virtual_album_grid(
+                    "composer-albums-grid",
                     "composer-album",
-                    &library,
-                    &composer_albums,
-                    grid.card,
+                    composer_albums,
+                    grid,
                     |entry| SharedString::from(Arc::clone(&entry.artist)),
+                    &self.albums_scroll,
                     &self.store,
                     &self.router,
-                    window,
                     cx,
-                );
-                scroll_area(
-                    "composer-albums-scroll",
-                    self.router.read(cx).scroll.bind(&self.albums_scroll),
-                    grid_all(cards),
                 )
-                .into_any_element()
             }
         };
 

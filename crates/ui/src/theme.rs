@@ -16,11 +16,13 @@ pub const FONT: &str = "Allo";
 /// shaping, which took 1 to 2.5 ms per line of Japanese text. Families that aren't
 /// installed are skipped, and characters none of them cover still go through
 /// cosmic-text's search.
-const FALLBACK_FONTS: [&str; 5] = [
+const FALLBACK_FONTS: [&str; 7] = [
     "Noto Sans CJK JP",
     "Noto Sans CJK KR",
     "Noto Sans CJK SC",
     "Noto Sans",
+    "Noto Sans Symbols",
+    "Noto Sans Symbols 2",
     "DejaVu Sans",
 ];
 

@@ -9,14 +9,15 @@ use std::{
 };
 
 use gpui::{
-    AnyElement, App, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
+    AnyElement, App, AsyncApp, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, ScrollHandle, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Window, div, px, relative,
+    Styled as _, WeakEntity, Window, div, px, relative,
 };
 use overture_library::{
-    AlbumId, Library, TrackId,
+    AlbumId, Database, Library, TrackId,
     stats::{self, AlbumKey, DayCount, Period, RankBy, Ranked, Streaks},
 };
+use overture_system::database_file;
 
 use crate::{
     assets::{Icon, icon},
@@ -80,10 +81,9 @@ impl StatsPeriod {
     }
 }
 
-/// Cached statistics snapshot computed from the store's play history.
+/// Cached statistics snapshot computed off the UI thread from SQLite play history.
 struct StatsSnapshot {
     revision: u64,
-    current_track: Option<TrackId>,
     period: StatsPeriod,
     rank_by: RankBy,
     has_records: bool,
@@ -110,6 +110,7 @@ pub struct StatsView {
     rank_by: RankBy,
     scroll: ScrollHandle,
     snapshot: Option<StatsSnapshot>,
+    pending_key: Option<(u64, StatsPeriod, RankBy)>,
 }
 
 impl std::fmt::Debug for StatsView {
@@ -130,20 +131,40 @@ impl StatsView {
             rank_by: RankBy::Plays,
             scroll: ScrollHandle::new(),
             snapshot: None,
+            pending_key: None,
         }
     }
 
-    fn ensure_snapshot(&mut self, store: &Store) -> &StatsSnapshot {
-        let fresh = self.snapshot.as_ref().is_some_and(|snap| {
-            snap.revision == store.revision
-                && snap.current_track == store.player.track
-                && snap.period == self.period
-                && snap.rank_by == self.rank_by
-        });
-        if !fresh {
-            self.snapshot = Some(compute_snapshot(store, self.period, self.rank_by));
+    fn request_snapshot(&mut self, library: Arc<Library>, revision: u64, cx: &mut Context<Self>) {
+        let key = (revision, self.period, self.rank_by);
+        let fresh = self
+            .snapshot
+            .as_ref()
+            .is_some_and(|snap| (snap.revision, snap.period, snap.rank_by) == key);
+        if fresh || self.pending_key == Some(key) {
+            return;
         }
-        self.snapshot.as_ref().expect("stats snapshot populated")
+        self.pending_key = Some(key);
+        let period = self.period;
+        let rank_by = self.rank_by;
+        let task = cx
+            .background_executor()
+            .spawn(async move { compute_snapshot_async(&library, period, rank_by, revision) });
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let computed = task.await;
+            let _ = this.update(cx, |view, cx| {
+                if view.pending_key == Some(key) {
+                    view.pending_key = None;
+                }
+                if (view.store.read(cx).revision, view.period, view.rank_by) == key
+                    || view.snapshot.is_none()
+                {
+                    view.snapshot = Some(computed);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 }
 
@@ -152,9 +173,13 @@ impl Render for StatsView {
         let palette = palette(cx);
         let state = self.store.read(cx);
         let library = Arc::clone(&state.library);
+        let revision = state.revision;
+        let loading_library = state.loading_library;
         let period = self.period;
         let rank_by = self.rank_by;
-        self.ensure_snapshot(state);
+        if !loading_library {
+            self.request_snapshot(Arc::clone(&library), revision, cx);
+        }
 
         let period_entity = cx.entity();
         let period_items: [(SharedString, StatsPeriod); 4] = [
@@ -198,7 +223,14 @@ impl Render for StatsView {
                 &palette,
             ));
 
-        let snap = self.snapshot.as_ref().expect("stats snapshot populated");
+        let Some(snap) = self.snapshot.as_ref() else {
+            return page_frame(window).child(header(
+                "Listening stats",
+                Some(period.subtitle().into()),
+                controls,
+                &palette,
+            ));
+        };
         if !snap.has_records {
             return page_frame(window)
                 .child(header(
@@ -317,31 +349,45 @@ impl Render for StatsView {
     }
 }
 
-/// Computes a full [`StatsSnapshot`] from `store`.
-fn compute_snapshot(store: &Store, period: StatsPeriod, rank_by: RankBy) -> StatsSnapshot {
+/// Computes a full [`StatsSnapshot`] off the UI thread using its own SQLite connection.
+fn compute_snapshot_async(
+    library: &Library,
+    period: StatsPeriod,
+    rank_by: RankBy,
+    revision: u64,
+) -> StatsSnapshot {
     let timestamp = now();
     let (from, to) = period.to_period().range(timestamp);
-    let records = store.play_history(from, to).unwrap_or_default();
+    let database = Database::open(&database_file()).ok();
+    let records = database
+        .as_ref()
+        .and_then(|db| db.plays(from, to).ok())
+        .unwrap_or_default();
     let all_records = if period == StatsPeriod::All {
         records.clone()
     } else {
-        store.play_history(i64::MIN, i64::MAX).unwrap_or_default()
+        database
+            .as_ref()
+            .and_then(|db| db.plays(i64::MIN, i64::MAX).ok())
+            .unwrap_or_default()
     };
-    let first_plays = store.first_plays().unwrap_or_default();
+    let first_plays = database
+        .as_ref()
+        .and_then(|db| db.first_plays().ok())
+        .unwrap_or_default();
     build_snapshot(
-        &store.library,
+        library,
         &records,
         &all_records,
         &first_plays,
         period,
         rank_by,
         timestamp,
-        store.revision,
-        store.player.track,
+        revision,
     )
 }
 
-/// Pure aggregation behind [`compute_snapshot`] for deterministic testing.
+/// Pure aggregation behind [`compute_snapshot_async`] for deterministic testing.
 #[expect(
     clippy::too_many_arguments,
     reason = "snapshot assembly takes pre-fetched library, history slices and cache keys"
@@ -355,7 +401,6 @@ fn build_snapshot(
     rank_by: RankBy,
     timestamp: i64,
     revision: u64,
-    current_track: Option<TrackId>,
 ) -> StatsSnapshot {
     let (from, to) = period.to_period().range(timestamp);
     let total_listened = stats::total_listening(records);
@@ -378,7 +423,6 @@ fn build_snapshot(
 
     StatsSnapshot {
         revision,
-        current_track,
         period,
         rank_by,
         has_records: !records.is_empty(),
@@ -1238,7 +1282,6 @@ mod tests {
             RankBy::Plays,
             now,
             1,
-            None,
         );
         assert!(snap.has_records);
         assert_eq!(snap.total_plays, 2);

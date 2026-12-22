@@ -34,7 +34,7 @@ use crate::{
         selection::{Pick, TableSelection},
         tracklist::{TABULAR_NUMBERS, duration},
     },
-    covers::{Quality, track_cover},
+    covers::{Quality, preload, track_cover},
     nav::Router,
     store::Store,
     theme::{Palette, palette},
@@ -467,7 +467,6 @@ pub fn date(seconds: i64) -> SharedString {
 /// What the rows of the table draw from, captured once per frame.
 #[derive(Clone)]
 pub struct SongRows {
-    library: Arc<Library>,
     tracks: Arc<[usize]>,
     current: Option<TrackId>,
     columns: Arc<[ColumnLayout]>,
@@ -547,7 +546,6 @@ impl SongRows {
         let metrics = crate::layout::LayoutMetrics::current(window, &state.config);
         Self {
             row_height: metrics.row,
-            library: Arc::clone(&state.library),
             tracks,
             current: state.player.track,
             playlist_palette: None,
@@ -691,7 +689,10 @@ impl SongRows {
             let playlist = rows
                 .positions(&[position])
                 .and_then(|(id, positions)| Some((id, *positions.first()?)));
-            let target = track_target(&rows.library, index, playlist);
+            let target = {
+                let library = &rows.store.read(cx).library;
+                track_target(library, index, playlist)
+            };
             track_menu_in(popup, &rows.store, &rows.router, target, window, cx)
         }
     }
@@ -755,19 +756,29 @@ impl SongRows {
         window: &mut Window,
         cx: &mut App,
     ) -> Vec<AnyElement> {
+        let library = Arc::clone(&self.store.read(cx).library);
+        let library_row = self.playlist_palette.is_none();
+        let edge = (self.row_height - if library_row { 14. } else { 10. }).min(64.);
+        let quality = Quality::for_physical_edge(edge * window.scale_factor());
+        let ahead_end = (range.end + 8).min(self.tracks.len());
+        for &index in &self.tracks[range.end.min(self.tracks.len())..ahead_end] {
+            if let Some(album) = library.album_of.get(index) {
+                preload(&library, album.0, quality, cx);
+            }
+        }
         range
-            .map(|position| self.row(position, window, cx))
+            .map(|position| self.row(&library, position, window, cx))
             .collect()
     }
 
     /// Row `position` of the table.
-    fn row(&self, position: usize, window: &mut Window, cx: &mut App) -> AnyElement {
+    fn row(&self, library: &Library, position: usize, window: &mut Window, cx: &mut App) -> AnyElement {
         let palette = self.playlist_palette.unwrap_or_else(|| palette(cx));
         let height = self.row_height;
         let library_row = self.playlist_palette.is_none();
         let edge = (height - if library_row { 14. } else { 10. }).min(64.);
         let index = self.tracks[position];
-        let track = &self.library.tracks[index];
+        let track = &library.tracks[index];
         let id = track.id;
         let playing = self.current == Some(id);
         let group: SharedString = format!("song-row-{position}").into();
@@ -789,7 +800,7 @@ impl SongRows {
                             .gap(px(14.0))
                             .child(cover(
                                 track_cover(
-                                    &self.library,
+                                    library,
                                     index,
                                     Quality::for_physical_edge(edge * window.scale_factor()),
                                     window,

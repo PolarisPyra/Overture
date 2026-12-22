@@ -1369,9 +1369,12 @@ impl Worker {
             None => {
                 if let Some(preparing) = self.preparing.take()
                     && preparing.token == next.token
-                    && let Ok(prepared) = preparing.receiver.recv()
                 {
-                    prepared.source
+                    preparing.interrupt.store(true, Ordering::Relaxed);
+                    match preparing.receiver.recv_timeout(Duration::from_millis(50)) {
+                        Ok(prepared) => prepared.source,
+                        Err(_) => self.open(&next),
+                    }
                 } else {
                     self.open(&next)
                 }

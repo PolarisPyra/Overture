@@ -101,13 +101,24 @@ impl Database {
     ///
     /// Returns [`DatabaseError::Sqlite`] when the query fails.
     pub fn playlists(&self) -> Result<Vec<(i64, String, Vec<TrackId>)>, DatabaseError> {
-        let mut lists = self
-            .connection
-            .prepare("SELECT id, name FROM playlists ORDER BY name COLLATE NOCASE")?
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, Vec::new())))?
-            .collect::<Result<Vec<(i64, String, Vec<TrackId>)>, _>>()?;
-        for (id, _, tracks) in &mut lists {
-            *tracks = self.playlist_tracks(*id)?;
+        let mut statement = self.connection.prepare(
+            "SELECT p.id, p.name, e.track_id
+             FROM playlists p
+             LEFT JOIN playlist_tracks e ON e.playlist_id = p.id
+             ORDER BY p.name COLLATE NOCASE, p.id, e.position",
+        )?;
+        let mut rows = statement.query([])?;
+        let mut lists: Vec<(i64, String, Vec<TrackId>)> = Vec::new();
+        while let Some(row) = rows.next()? {
+            let id: i64 = row.get(0)?;
+            let track: Option<i64> = row.get(2)?;
+            if lists.last().is_none_or(|(last_id, _, _)| *last_id != id) {
+                let name: String = row.get(1)?;
+                lists.push((id, name, Vec::new()));
+            }
+            if let (Some(track_id), Some((_, _, tracks))) = (track, lists.last_mut()) {
+                tracks.push(TrackId(track_id));
+            }
         }
         Ok(lists)
     }

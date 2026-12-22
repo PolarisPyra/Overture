@@ -119,15 +119,23 @@ impl Disc {
         self.pixels = pixels;
         let still = (!playing || cx.reduce_motion()).then(|| self.index());
         let Some(image) = cover else {
-            if let Some(at) = still
-                && let Some(made) = self.frames_of
-                && made.still.is_none()
-            {
-                self.keep_still(at, made.image);
-                cx.notify();
-            }
             return;
         };
+        // Keep an already-baked whole turn across pause/resume so resuming
+        // playback does not re-resample 120 frames or churn GPU textures.
+        if let Some(made) = self.frames_of
+            && made.image == image.id
+            && made.pixels == pixels
+            && made.still.is_none()
+        {
+            if self.cover.as_ref().is_none_or(|shown| shown.id != image.id) {
+                self.cover = Some(Arc::clone(&image));
+                cx.notify();
+            }
+            self.making = None;
+            self.rotating = None;
+            return;
+        }
         let copies = Copies {
             image: image.id,
             pixels,
@@ -144,20 +152,6 @@ impl Disc {
             return;
         }
         if self.making == Some(copies) {
-            return;
-        }
-        // A whole turn of this cover already holds the copy a stopped disc needs.
-        if let Some(at) = still
-            && self.frames_of
-                == Some(Copies {
-                    still: None,
-                    ..copies
-                })
-        {
-            self.keep_still(at, image.id);
-            self.making = None;
-            self.rotating = None;
-            cx.notify();
             return;
         }
         self.making = Some(copies);
@@ -206,24 +200,6 @@ impl Disc {
         )]
         let index = (self.turns * FRAMES as f32) as usize;
         index % FRAMES
-    }
-
-    /// Cuts a whole turn of `image` down to copy `at`, moving the rest to `stale`.
-    fn keep_still(&mut self, at: usize, image: ImageId) {
-        let Some(kept) = self.frames.get(at).cloned() else {
-            return;
-        };
-        self.stale.extend(
-            self.frames
-                .drain(..)
-                .filter(|copy| !Arc::ptr_eq(copy, &kept)),
-        );
-        self.frames.push(kept);
-        self.frames_of = Some(Copies {
-            image,
-            pixels: self.frames_of.map_or(self.pixels, |made| made.pixels),
-            still: Some(at),
-        });
     }
 
     /// Empties the disc and lets go of its rotated copies.

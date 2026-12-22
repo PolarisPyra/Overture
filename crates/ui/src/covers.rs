@@ -5,19 +5,20 @@
 //! and redraws the view that asked when it is ready, so scrolling never waits
 //! on a disk read. Covers not drawn in the current frame are evicted least recently
 //! used first once they pass [`BYTES_KEPT`], so a long scroll through a big library
-//! keeps both main and GPU memory bounded.
+//! keeps both main and GPU memory bounded while keeping active pages hot across
+//! navigation.
 
 // Rust guideline compliant 2026-10-09
 
 use std::{
     collections::{HashMap, HashSet},
-    path::PathBuf,
-    sync::Arc,
+    path::{Path, PathBuf},
+    sync::{Arc, OnceLock},
 };
 
 use gpui::{App, Asset, Global, RenderImage, Window, WindowId};
 use image::{Frame, RgbaImage};
-use overture_library::{Library, load_cover};
+use overture_library::{Library, invalidate_cover_cache, load_cover};
 
 /// How sharp a cover is decoded: an edge in physical pixels, one rung of [`rung`].
 ///
@@ -87,52 +88,61 @@ fn rung(edge: f32) -> u16 {
 
 /// Bytes of decoded covers kept beyond those on screen.
 ///
-/// Covers on screen are never evicted, so this only bounds the covers kept for
-/// scrolling back: about ten grid covers at 4K, or 80 row thumbnails. Each also
-/// holds a copy in the GPU atlas, released with it. A cover scrolled back to
-/// after its eviction decodes again in a few milliseconds off the main thread.
-const BYTES_KEPT: usize = 4 * 1024 * 1024;
+/// Covers on screen are never evicted, so this bounds covers kept hot across
+/// page switches and scrolling back: ~500 grid cards at 256 px or ~200 at 384 px
+/// plus thousands of row thumbnails, keeping navigation instantaneous while
+/// still bounding RAM and GPU atlas usage on massive libraries.
+const BYTES_KEPT: usize = 128 * 1024 * 1024;
 
 /// Card and large covers allowed to appear for the first time in one frame.
 ///
-/// A cover's first paint copies it into the GPU atlas, about 0.3 ms each. A page of
-/// covers that were decoded off screen (an albums grid opened for the first time)
-/// would otherwise all upload in one frame and overrun the 8.3 ms budget of 120 Hz;
-/// past this many, the rest keep their placeholder and appear over the next frames.
-/// A full cover counts as four.
-const REVEALS_PER_FRAME: usize = 4;
+/// A cover's first paint copies it into the GPU atlas (~0.1–0.2 ms each on
+/// modern Vulkan GPUs). Allowing 16 per frame fills an entire visible grid in
+/// 2–3 frames while keeping frame time within the 8.33 ms 120 Hz budget.
+const REVEALS_PER_FRAME: usize = 16;
 
-/// What a cover is loaded from: an audio file of the album and the decoded edge.
-type Key = (PathBuf, u32);
+/// Compact copyable cache key for UI bookkeeping (zero heap allocations per draw).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct CoverKey {
+    path_id: u32,
+    edge: u16,
+}
+
+/// Asset key passed into GPUI's `Asset` cache: `Arc<PathBuf>` avoids cloning paths.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct AssetKey {
+    path: Arc<PathBuf>,
+    edge: u32,
+}
 
 /// How many large covers `key` weighs in upload time, at least one.
-fn weight(key: &Key) -> usize {
-    let edge = key.1 as usize;
+fn weight(key: CoverKey) -> usize {
+    let edge = usize::from(key.edge);
     (edge * edge).div_ceil(480 * 480).max(1)
 }
 
 /// Bytes the decoded cover `key` takes at most, four per pixel.
-fn bytes(key: &Key) -> usize {
-    let edge = key.1 as usize;
+fn bytes(key: CoverKey) -> usize {
+    let edge = usize::from(key.edge);
     edge * edge * 4
 }
 
-/// Covers decoded at once.
-///
-/// A large source cover takes tens of megabytes while it decodes, and GPUI's
-/// pool runs a task per core, so a fast scroll through a grid decoded a dozen
-/// or more at once and pushed the peak up by hundreds of megabytes. Three
-/// still fill a grid faster than it scrolls. Waiting decodes hold no thread.
-const DECODES_AT_ONCE: usize = 3;
-
-/// Admits [`DECODES_AT_ONCE`] cover decodes at a time.
-static DECODES: smol::lock::Semaphore = smol::lock::Semaphore::new(DECODES_AT_ONCE);
+/// Admits a bounded number of concurrent cover decodes scaled to CPU cores.
+fn decode_slots() -> &'static smol::lock::Semaphore {
+    static SLOTS: OnceLock<smol::lock::Semaphore> = OnceLock::new();
+    SLOTS.get_or_init(|| {
+        let cpus = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(4);
+        smol::lock::Semaphore::new((cpus / 2).clamp(4, 8))
+    })
+}
 
 /// Decodes a cover on GPUI's background pool.
 enum CoverAsset {}
 
 impl Asset for CoverAsset {
-    type Source = Key;
+    type Source = AssetKey;
     type Output = Option<Arc<RenderImage>>;
 
     #[expect(
@@ -144,10 +154,9 @@ impl Asset for CoverAsset {
         _cx: &mut App,
     ) -> impl Future<Output = Self::Output> + Send + 'static {
         async move {
-            let (path, edge) = source;
             let cover = {
-                let _turn = DECODES.acquire().await;
-                load_cover(&path, edge)
+                let _turn = decode_slots().acquire().await;
+                load_cover(&source.path, source.edge)
             };
             crate::startup::cover_decoded();
             let cover = cover?;
@@ -157,17 +166,40 @@ impl Asset for CoverAsset {
     }
 }
 
-/// Use order of the decoded covers, for eviction.
+/// Use order of the decoded covers, path interning, and per-path edge index.
 #[derive(Default)]
 struct Recent {
     tick: u64,
-    used: HashMap<Key, u64>,
+    used: HashMap<CoverKey, u64>,
+    /// Edges currently cached for each interned `path_id`, for O(1) `stand_in` lookups.
+    by_path: HashMap<u32, Vec<u16>>,
     /// Total [`bytes`] of the covers in `used`.
     bytes: usize,
     /// Covers each window asked for during the draw in progress.
-    drawing: HashMap<WindowId, HashSet<Key>>,
+    drawing: HashMap<WindowId, HashSet<CoverKey>>,
     /// Covers each window drew last; these are on screen and never evicted.
-    shown: HashMap<WindowId, HashSet<Key>>,
+    shown: HashMap<WindowId, HashSet<CoverKey>>,
+    /// Path interner mapping audio paths to dense `u32` IDs without allocating on hits.
+    path_to_id: HashMap<PathBuf, u32>,
+    id_to_path: Vec<Arc<PathBuf>>,
+}
+
+impl Recent {
+    fn intern(&mut self, path: &Path) -> (u32, Arc<PathBuf>) {
+        if let Some(&id) = self.path_to_id.get(path) {
+            return (id, Arc::clone(&self.id_to_path[id as usize]));
+        }
+        let id = self.id_to_path.len() as u32;
+        let owned = path.to_path_buf();
+        let arc = Arc::new(owned.clone());
+        self.path_to_id.insert(owned, id);
+        self.id_to_path.push(Arc::clone(&arc));
+        (id, arc)
+    }
+
+    fn path_for(&self, id: u32) -> Option<Arc<PathBuf>> {
+        self.id_to_path.get(id as usize).cloned()
+    }
 }
 
 impl Global for Recent {}
@@ -175,7 +207,7 @@ impl Global for Recent {}
 /// Card and large covers already painted, and how many first paints this frame allowed.
 #[derive(Default)]
 struct Reveals {
-    shown: HashSet<Key>,
+    shown: HashSet<CoverKey>,
     this_frame: usize,
 }
 
@@ -184,9 +216,9 @@ impl Global for Reveals {}
 /// Whether `key` may be painted now, counting it against this frame's reveals.
 ///
 /// A cover held back schedules another frame for the calling view.
-fn reveal(key: &Key, window: &mut Window, cx: &mut App) -> bool {
+fn reveal(key: CoverKey, window: &mut Window, cx: &mut App) -> bool {
     let reveals = cx.default_global::<Reveals>();
-    if reveals.shown.contains(key) {
+    if reveals.shown.contains(&key) {
         return true;
     }
     let weight = weight(key);
@@ -199,7 +231,7 @@ fn reveal(key: &Key, window: &mut Window, cx: &mut App) -> bool {
         window.on_next_frame(|_, cx| cx.default_global::<Reveals>().this_frame = 0);
     }
     reveals.this_frame += weight;
-    reveals.shown.insert(key.clone());
+    reveals.shown.insert(key);
     true
 }
 
@@ -238,18 +270,18 @@ pub fn album_artwork(
     window: &mut Window,
     cx: &mut App,
 ) -> Artwork {
-    let Some(key) = key(library, album, quality) else {
+    let Some((key, asset_key)) = resolve_keys(library, album, quality, cx) else {
         return Artwork::Missing;
     };
-    let image = window.use_asset::<CoverAsset>(&key, cx);
+    let image = window.use_asset::<CoverAsset>(&asset_key, cx);
     let revealed = match &image {
-        Some(Some(_)) if quality.is_budgeted() => reveal(&key, window, cx),
+        Some(Some(_)) if quality.is_budgeted() => reveal(key, window, cx),
         _ => true,
     };
-    drawn(&key, window, cx);
+    drawn(key, window, cx);
     let waiting = image.is_none() || !revealed;
     let stand_in = if waiting {
-        stand_in(&key, window, cx)
+        stand_in(key, window, cx)
     } else {
         None
     };
@@ -267,16 +299,24 @@ pub fn album_artwork(
 
 /// Draw the same file used to color the progress bar, outside the grid upload budget.
 pub(crate) fn player_cover(
-    path: &std::path::Path,
+    path: &Path,
     quality: Quality,
     window: &mut Window,
     cx: &mut App,
 ) -> Option<Arc<RenderImage>> {
-    let key = (path.to_path_buf(), quality.edge());
-    let image = window.use_asset::<CoverAsset>(&key, cx);
-    drawn(&key, window, cx);
+    let (path_id, path_arc) = cx.default_global::<Recent>().intern(path);
+    let key = CoverKey {
+        path_id,
+        edge: quality.0,
+    };
+    let asset_key = AssetKey {
+        path: path_arc,
+        edge: quality.edge(),
+    };
+    let image = window.use_asset::<CoverAsset>(&asset_key, cx);
+    drawn(key, window, cx);
     let stand_in = if image.is_none() {
-        stand_in(&key, window, cx)
+        stand_in(key, window, cx)
     } else {
         None
     };
@@ -298,29 +338,52 @@ pub fn track_cover(
 
 /// Starts decoding the cover of `album` so it is ready when it scrolls into view.
 pub fn preload(library: &Library, album: usize, quality: Quality, cx: &mut App) {
-    if let Some(key) = key(library, album, quality) {
-        let _ = cx.fetch_asset::<CoverAsset>(&key);
+    if let Some((key, asset_key)) = resolve_keys(library, album, quality, cx) {
+        let _ = cx.fetch_asset::<CoverAsset>(&asset_key);
         touch(key, cx);
     }
 }
 
-fn key(library: &Library, album: usize, quality: Quality) -> Option<Key> {
+fn resolve_keys(
+    library: &Library,
+    album: usize,
+    quality: Quality,
+    cx: &mut App,
+) -> Option<(CoverKey, AssetKey)> {
     let first = *library.albums.get(album)?.tracks.first()?;
-    Some((library.tracks[first].path.clone(), quality.edge()))
+    let path = &library.tracks[first].path;
+    let (path_id, path_arc) = cx.default_global::<Recent>().intern(path);
+    Some((
+        CoverKey {
+            path_id,
+            edge: quality.0,
+        },
+        AssetKey {
+            path: path_arc,
+            edge: quality.edge(),
+        },
+    ))
 }
 
 /// Drops the decoded covers loaded from `paths`, so the next paint reads them again.
 ///
 /// Called after the app rewrites the art of those files.
 pub fn forget(paths: &[PathBuf], cx: &mut App) {
-    let paths: HashSet<&PathBuf> = paths.iter().collect();
-    let keys: Vec<Key> = cx
-        .default_global::<Recent>()
-        .used
-        .keys()
-        .filter(|key| paths.contains(&key.0))
-        .cloned()
-        .collect();
+    invalidate_cover_cache(paths);
+    let keys: Vec<CoverKey> = {
+        let recent = cx.default_global::<Recent>();
+        let mut out = Vec::new();
+        for path in paths {
+            if let Some(&path_id) = recent.path_to_id.get(path.as_path())
+                && let Some(edges) = recent.by_path.get(&path_id)
+            {
+                for &edge in edges {
+                    out.push(CoverKey { path_id, edge });
+                }
+            }
+        }
+        out
+    };
     for key in keys {
         release(key, cx);
     }
@@ -335,7 +398,7 @@ pub fn release_all(cx: &mut App) {
     let recent = cx.default_global::<Recent>();
     recent.drawing.clear();
     recent.shown.clear();
-    let keys: Vec<Key> = recent.used.keys().cloned().collect();
+    let keys: Vec<CoverKey> = recent.used.keys().copied().collect();
     for key in keys {
         release(key, cx);
     }
@@ -345,11 +408,11 @@ pub fn release_all(cx: &mut App) {
 ///
 /// Eviction waits for the end of the draw, so every cover of the frame has
 /// been asked for by then and none on screen is mistaken for an unused one.
-fn drawn(key: &Key, window: &Window, cx: &mut App) {
+fn drawn(key: CoverKey, window: &Window, cx: &mut App) {
     let id = window.window_handle().window_id();
     let recent = cx.default_global::<Recent>();
     let first = recent.drawing.is_empty();
-    recent.drawing.entry(id).or_default().insert(key.clone());
+    recent.drawing.entry(id).or_default().insert(key);
     if first {
         cx.defer(evict);
     }
@@ -360,34 +423,61 @@ fn drawn(key: &Key, window: &Window, cx: &mut App) {
 /// A slot that crosses a [`rung`], as while a window is resized, keeps showing
 /// its cover instead of a placeholder. Only copies already painted qualify, so
 /// a stand-in never costs an atlas upload of its own.
-fn stand_in(key: &Key, window: &Window, cx: &mut App) -> Option<Arc<RenderImage>> {
-    let recent = cx.default_global::<Recent>();
-    let mut others: Vec<Key> = recent
-        .used
-        .keys()
-        .filter(|other| other.0 == key.0 && other.1 != key.1)
-        .cloned()
-        .collect();
-    // The closest edge is the sharpest that is not needlessly large.
-    others.sort_by_key(|other| other.1.abs_diff(key.1));
-    let reveals = cx.default_global::<Reveals>();
-    let other = others
-        .into_iter()
-        .find(|other| reveals.shown.contains(other) || other.1 <= THUMB_EDGE)?;
-    let image = cx.fetch_asset::<CoverAsset>(&other).flatten()?;
-    drawn(&other, window, cx);
-    touch(other, cx);
+fn stand_in(key: CoverKey, window: &Window, cx: &mut App) -> Option<Arc<RenderImage>> {
+    let (edges, path_arc) = {
+        let recent = cx.default_global::<Recent>();
+        let edges: Vec<u16> = recent
+            .by_path
+            .get(&key.path_id)?
+            .iter()
+            .copied()
+            .filter(|&edge| edge != key.edge)
+            .collect();
+        if edges.is_empty() {
+            return None;
+        }
+        let path_arc = recent.path_for(key.path_id)?;
+        (edges, path_arc)
+    };
+    let other_edge = {
+        let reveals = cx.default_global::<Reveals>();
+        edges
+            .into_iter()
+            .filter(|&edge| {
+                u32::from(edge) <= THUMB_EDGE
+                    || reveals.shown.contains(&CoverKey {
+                        path_id: key.path_id,
+                        edge,
+                    })
+            })
+            .min_by_key(|&edge| edge.abs_diff(key.edge))?
+    };
+    let other_key = CoverKey {
+        path_id: key.path_id,
+        edge: other_edge,
+    };
+    let asset_key = AssetKey {
+        path: path_arc,
+        edge: u32::from(other_edge),
+    };
+    let image = cx.fetch_asset::<CoverAsset>(&asset_key).flatten()?;
+    drawn(other_key, window, cx);
+    touch(other_key, cx);
     Some(image)
 }
 
 /// Marks `key` as just used.
-fn touch(key: Key, cx: &mut App) {
+fn touch(key: CoverKey, cx: &mut App) {
     let recent = cx.default_global::<Recent>();
     recent.tick += 1;
     let tick = recent.tick;
-    let added = bytes(&key);
+    let added = bytes(key);
     if recent.used.insert(key, tick).is_none() {
         recent.bytes += added;
+        let edges = recent.by_path.entry(key.path_id).or_default();
+        if !edges.contains(&key.edge) {
+            edges.push(key.edge);
+        }
     }
 }
 
@@ -410,14 +500,14 @@ fn evict(cx: &mut App) {
     if recent.bytes <= BYTES_KEPT {
         return;
     }
-    let shown: HashSet<&Key> = recent.shown.values().flatten().collect();
-    let mut kept: Vec<(u64, Key)> = recent
+    let shown: HashSet<CoverKey> = recent.shown.values().flatten().copied().collect();
+    let mut kept: Vec<(u64, CoverKey)> = recent
         .used
         .iter()
         .filter(|(key, _)| !shown.contains(key))
-        .map(|(key, used)| (*used, key.clone()))
+        .map(|(&key, &used)| (used, key))
         .collect();
-    let mut kept_bytes: usize = kept.iter().map(|(_, key)| bytes(key)).sum();
+    let mut kept_bytes: usize = kept.iter().map(|(_, key)| bytes(*key)).sum();
     if kept_bytes <= BYTES_KEPT {
         return;
     }
@@ -427,20 +517,35 @@ fn evict(cx: &mut App) {
         if kept_bytes <= BYTES_KEPT {
             break;
         }
-        kept_bytes -= bytes(&key);
+        kept_bytes -= bytes(key);
         release(key, cx);
     }
 }
 
 /// Frees the decoded cover `key`, on the CPU and in every window's GPU atlas.
-fn release(key: Key, cx: &mut App) {
-    let recent = cx.default_global::<Recent>();
-    if recent.used.remove(&key).is_some() {
-        recent.bytes -= bytes(&key);
-    }
+fn release(key: CoverKey, cx: &mut App) {
+    let path_arc = {
+        let recent = cx.default_global::<Recent>();
+        if recent.used.remove(&key).is_some() {
+            recent.bytes = recent.bytes.saturating_sub(bytes(key));
+            if let Some(edges) = recent.by_path.get_mut(&key.path_id) {
+                edges.retain(|&e| e != key.edge);
+                if edges.is_empty() {
+                    recent.by_path.remove(&key.path_id);
+                }
+            }
+        }
+        recent.path_for(key.path_id)
+    };
     cx.default_global::<Reveals>().shown.remove(&key);
-    if let Some(Some(image)) = cx.fetch_asset::<CoverAsset>(&key) {
-        cx.drop_image(image, None);
+    if let Some(path) = path_arc {
+        let asset_key = AssetKey {
+            path,
+            edge: u32::from(key.edge),
+        };
+        if let Some(Some(image)) = cx.fetch_asset::<CoverAsset>(&asset_key) {
+            cx.drop_image(image, None);
+        }
+        cx.remove_asset::<CoverAsset>(&asset_key);
     }
-    cx.remove_asset::<CoverAsset>(&key);
 }

@@ -7,13 +7,13 @@ use std::{collections::HashSet, sync::Arc, time::Duration};
 use gpui::{
     AnyElement, App, Context, Div, ElementId, Entity, FontWeight, InteractiveElement as _,
     IntoElement, ParentElement as _, ScrollHandle, SharedString, Stateful,
-    StatefulInteractiveElement as _, Styled as _, Window,
+    StatefulInteractiveElement as _, Styled as _, UniformListScrollHandle, Window,
     component::{
         button::{Button, ButtonCustomVariant, ButtonVariants as _},
         menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
         scroll::{Scrollbar, ScrollbarMode},
     },
-    div, phi, px,
+    div, px, uniform_list,
 };
 use overture_library::{AlbumId, Library, TrackId};
 
@@ -24,13 +24,13 @@ use crate::{
         controls::{WEIGHT_HEADING, action, empty, h1},
         menus::album_menu,
     },
-    covers::{Quality, album_artwork},
+    covers::{Quality, album_artwork, preload},
     nav::{Route, Router},
     store::Store,
     theme::{Palette, palette},
     tokens::{
         ACTION, GRID_GAP_X, GRID_GAP_Y, ICON, ICON_SMALL, PAGE_BOTTOM, PAGE_TOP, PAGE_X,
-        RADIUS_CARD, RADIUS_COVER, TEXT, TEXT_CAPTION, TEXT_H1, TEXT_HERO, TEXT_SMALL,
+        RADIUS_CARD, RADIUS_COVER, RADIUS_ROW, TEXT, TEXT_CAPTION, TEXT_H1, TEXT_HERO, TEXT_SMALL,
     },
     views::mixes::mosaic,
 };
@@ -654,15 +654,15 @@ pub fn icon_pill(
     }
 }
 
-/// A sort dropdown pill styled identically to the Albums page sort button.
-pub fn sort_dropdown<T: Copy + PartialEq + 'static>(
+/// A sort dropdown styled as a bordered rounded rectangle.
+pub fn sort_dropdown<T: Copy + PartialEq + 'static, U: Fn(T, &mut App) + Clone + 'static>(
     id: &'static str,
     current: T,
     options: &'static [(&'static str, T)],
-    on_select: impl Fn(T, &mut App) + Clone + 'static,
+    on_select: U,
     palette: &Palette,
     cx: &mut App,
-) -> impl IntoElement {
+) -> impl IntoElement + use<T, U> {
     let label = options
         .iter()
         .find(|(_, option)| *option == current)
@@ -670,19 +670,35 @@ pub fn sort_dropdown<T: Copy + PartialEq + 'static>(
     Button::new(id)
         .custom(surface_button_variant(palette, cx))
         .bg(palette.bg3)
-        .h_auto()
-        .px(px(14.0))
-        .py(px(9.0))
-        .rounded_full()
+        .h(px(34.0))
+        .p_0()
+        .rounded(px(RADIUS_ROW))
+        .cursor_pointer()
         .child(
             div()
+                .h_full()
+                .px(px(12.0))
                 .flex()
                 .items_center()
-                .gap(px(8.0))
-                .text_size(crate::layout::font(TEXT))
-                .line_height(phi())
-                .child(icon(Icon::CaretDown, 16.0, palette.fg))
-                .child(format!("Sort: {label}")),
+                .gap(px(10.0))
+                .rounded(px(RADIUS_ROW))
+                .border_1()
+                .border_color(palette.line)
+                .text_size(crate::layout::font(TEXT_SMALL))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(div().text_color(palette.fg2).child("Sort:"))
+                        .child(
+                            div()
+                                .text_color(palette.fg)
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(label),
+                        ),
+                )
+                .child(icon(Icon::CaretDown, 13.0, palette.fg2)),
         )
         .dropdown_menu(move |mut menu, _, _| {
             for &(option_label, option) in options {
@@ -697,7 +713,7 @@ pub fn sort_dropdown<T: Copy + PartialEq + 'static>(
         })
 }
 
-/// An ascending/descending toggle pill styled identically to the Albums page.
+/// An ascending/descending toggle styled to match [`sort_dropdown`].
 pub fn direction_button(
     id: impl Into<ElementId>,
     descending: bool,
@@ -706,13 +722,17 @@ pub fn direction_button(
     let hover = palette.bg4;
     div()
         .id(id)
-        .px(px(14.0))
-        .py(px(9.0))
+        .h(px(34.0))
+        .px(px(12.0))
         .flex()
         .items_center()
         .gap(px(8.0))
-        .rounded_full()
+        .rounded(px(RADIUS_ROW))
         .bg(palette.bg3)
+        .border_1()
+        .border_color(palette.line)
+        .text_size(crate::layout::font(TEXT_SMALL))
+        .font_weight(FontWeight::MEDIUM)
         .text_color(palette.fg)
         .cursor_pointer()
         .hover(move |style| style.bg(hover))
@@ -722,8 +742,8 @@ pub fn direction_button(
             } else {
                 Icon::SortAscending
             },
-            16.0,
-            palette.fg,
+            15.0,
+            palette.fg2,
         ))
         .child(if descending {
             "Descending"
@@ -739,7 +759,7 @@ pub fn direction_button(
 )]
 pub fn album_grid_card(
     id_prefix: &'static str,
-    library: &Arc<Library>,
+    library: &Library,
     album: usize,
     width: f32,
     subtitle: SharedString,
@@ -753,15 +773,15 @@ pub fn album_grid_card(
     let open = router.clone();
     let play = store.clone();
     let tracks: Arc<[usize]> = entry.tracks.clone().into();
-    let (menu_store, menu_router, menu_library) =
-        (store.clone(), router.clone(), Arc::clone(library));
+    let (menu_store, menu_router) = (store.clone(), router.clone());
+    let art_edge = (width - 2.0 * CARD_BLEED).max(40.0);
     card(
         Card {
             id: ElementId::NamedInteger(id_prefix.into(), album as u64),
             artwork: album_artwork(
                 library,
                 album,
-                Quality::for_physical_edge(width * window.scale_factor()),
+                Quality::for_physical_edge(art_edge * window.scale_factor()),
                 window,
                 cx,
             ),
@@ -780,8 +800,9 @@ pub fn album_grid_card(
         },
         &palette(cx),
     )
-    .context_menu(move |popup, _, _| {
-        album_menu(popup, &menu_store, &menu_router, &menu_library, id)
+    .context_menu(move |popup, _, cx| {
+        let library = Arc::clone(&menu_store.read(cx).library);
+        album_menu(popup, &menu_store, &menu_router, &library, id)
     })
     .into_any_element()
 }
@@ -946,7 +967,7 @@ pub fn hero_mosaic(
 )]
 pub fn album_grid_cards(
     prefix: &'static str,
-    library: &Arc<Library>,
+    library: &Library,
     album_indices: &[usize],
     width: f32,
     mut subtitle: impl FnMut(&overture_library::Album) -> SharedString,
@@ -964,6 +985,71 @@ pub fn album_grid_cards(
             )
         })
         .collect()
+}
+
+/// Virtualized album card grid backed by `uniform_list`, with 2-row lookahead cover prefetch.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "virtualized album grid needs ids, list, layout, subtitle, scroll, store, router and app"
+)]
+pub fn virtual_album_grid(
+    list_id: &'static str,
+    card_prefix: &'static str,
+    album_indices: Arc<[usize]>,
+    grid: Grid,
+    subtitle: impl Fn(&overture_library::Album) -> SharedString + 'static,
+    scroll: &UniformListScrollHandle,
+    store: &Entity<Store>,
+    router: &Entity<Router>,
+    cx: &mut App,
+) -> AnyElement {
+    let total_rows = grid.rows(album_indices.len());
+    let store = store.clone();
+    let router_handle = router.clone();
+    list_scroll_area_bleed(
+        CARD_BLEED,
+        uniform_list(list_id, total_rows, move |range, window, cx| {
+            let library = Arc::clone(&store.read(cx).library);
+            // Prefetch 2 rows ahead so scrolling reveals warm covers on the first frame.
+            let art_edge = (grid.card - 2.0 * CARD_BLEED).max(40.0);
+            let quality = Quality::for_physical_edge(art_edge * window.scale_factor());
+            let ahead_from = (range.end * grid.columns).min(album_indices.len());
+            let ahead_to = ((range.end + 2) * grid.columns).min(album_indices.len());
+            for &album in &album_indices[ahead_from..ahead_to] {
+                preload(&library, album, quality, cx);
+            }
+            range
+                .map(|row| {
+                    let from = row * grid.columns;
+                    let to = (from + grid.columns).min(album_indices.len());
+                    let cards = album_indices[from..to]
+                        .iter()
+                        .filter_map(|&album| {
+                            let entry = library.albums.get(album)?;
+                            let sub = subtitle(entry);
+                            Some(album_grid_card(
+                                card_prefix,
+                                &library,
+                                album,
+                                grid.card,
+                                sub,
+                                &store,
+                                &router_handle,
+                                window,
+                                cx,
+                            ))
+                        })
+                        .collect();
+                    grid_row(cards, grid).into_any_element()
+                })
+                .collect()
+        })
+        .track_scroll(router.read(cx).scroll.bind(scroll))
+        .size_full()
+        .px(px(CARD_BLEED))
+        .pb(px(PAGE_BOTTOM)),
+    )
+    .into_any_element()
 }
 
 /// A collection card whose geometry matches [`crate::components::artwork::card`].

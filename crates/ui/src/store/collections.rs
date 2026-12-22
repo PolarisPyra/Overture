@@ -40,12 +40,15 @@ pub struct Collections {
     pub album_ratings: HashMap<(String, String), u8>,
     /// Artist ratings, 0 to 10, keyed by artist name.
     pub artist_ratings: HashMap<String, u8>,
+    /// Tracks downloaded for offline use, cached so smart playlists evaluate off SQLite.
+    pub offline_tracks: HashSet<TrackId>,
     /// Bumped on every change here, for views caching what they derive from it.
     pub revision: u64,
 }
 
 impl Store {
     /// Reads playlist details, smart playlists and ratings from the database.
+    #[allow(dead_code)]
     pub(super) fn load_collections(&mut self) {
         let Some(database) = &self.database else {
             return;
@@ -56,14 +59,16 @@ impl Store {
                 database.smart_playlists()?,
                 database.album_ratings()?,
                 database.artist_ratings()?,
+                database.offline_tracks()?,
             ))
         })();
         match loaded {
-            Ok((summaries, smart, album_ratings, artist_ratings)) => {
+            Ok((summaries, smart, album_ratings, artist_ratings, offline_tracks)) => {
                 self.collections.summaries = summaries;
                 self.collections.smart = smart;
                 self.collections.album_ratings = album_ratings;
                 self.collections.artist_ratings = artist_ratings;
+                self.collections.offline_tracks = offline_tracks;
                 self.collections.revision += 1;
             }
             Err(error) => self.report(&error),
@@ -353,13 +358,9 @@ impl Store {
     /// `seed` decides the order of randomly sorted playlists.
     #[must_use]
     pub fn evaluate_smart(&self, definition: &SmartPlaylist, seed: u64) -> Vec<usize> {
-        let offline: Option<HashSet<TrackId>> = self
-            .database
-            .as_ref()
-            .and_then(|database| database.offline_tracks().ok());
         let context = smart::Context {
             now: now(),
-            offline: offline.as_ref(),
+            offline: Some(&self.collections.offline_tracks),
             seed,
         };
         definition

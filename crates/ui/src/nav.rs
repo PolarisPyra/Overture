@@ -78,7 +78,7 @@ impl ScrollbarHandle for MainTrack {
 use overture_library::{AlbumId, TrackId};
 
 /// A page of the main area.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Route {
     /// Coverflow and shelves.
     Home,

@@ -3,7 +3,7 @@
 // Rust guideline compliant 2026-10-09
 
 use std::{
-    io::{Read, Seek},
+    io::{BufReader, Read, Seek},
     path::{Path, PathBuf},
     process::Command,
     sync::Arc,
@@ -11,8 +11,9 @@ use std::{
 };
 
 use lofty::{
-    config::ParseOptions,
+    config::{ParseOptions, ParsingMode},
     file::{AudioFile, FileType, TaggedFile, TaggedFileExt},
+    probe::Probe,
     tag::{Accessor, ItemKey, Tag},
 };
 
@@ -79,7 +80,10 @@ pub(crate) fn read(
     added_at: i64,
     options: &ScanOptions,
 ) -> Option<Track> {
-    let mut track = match lofty::read_from_path(path) {
+    let parse_options = ParseOptions::new()
+        .read_cover_art(false)
+        .parsing_mode(ParsingMode::Relaxed);
+    let mut track = match Probe::open(path).and_then(|probe| probe.options(parse_options).read()) {
         Ok(file) => from_lofty(path, &file, &options.separators),
         Err(_) => from_ffprobe(path, options)?,
     };
@@ -340,8 +344,9 @@ pub(crate) fn parse_rating(value: &str) -> Option<u8> {
 fn fmps_rating(path: &Path, file_type: FileType) -> Option<u8> {
     let options = ParseOptions::new()
         .read_properties(false)
-        .read_cover_art(false);
-    let mut reader = std::fs::File::open(path).ok()?;
+        .read_cover_art(false)
+        .parsing_mode(ParsingMode::Relaxed);
+    let mut reader = BufReader::new(std::fs::File::open(path).ok()?);
     let raw: Option<String> = match file_type {
         FileType::Flac => {
             let file = lofty::flac::FlacFile::read_from(&mut reader, options).ok()?;

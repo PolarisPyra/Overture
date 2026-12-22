@@ -220,6 +220,8 @@ struct BackdropState {
     current: Option<Arc<Backdrop>>,
     /// The backdrop fading out.
     previous: Option<Arc<Backdrop>>,
+    /// Superseded backdrops whose GPU textures still need to be released on paint.
+    stale: Vec<Arc<Backdrop>>,
     /// When the current backdrop arrived.
     shown_at: Option<Instant>,
     /// The backdrop being made.
@@ -321,9 +323,12 @@ impl LyricsView {
             let made = Arc::new(making.await);
             let _ = this.update(cx, |this, cx| {
                 let state = &mut this.backdrop;
-                // A backdrop that never finished fading in is dropped rather than faded out.
+                // A backdrop that never finished fading in is released on the next paint rather
+                // than leaked in the sprite atlas.
                 if state.previous.is_none() {
                     state.previous = state.current.take();
+                } else if let Some(old) = state.current.take() {
+                    state.stale.push(old);
                 }
                 state.current = Some(made);
                 state.shown_at = Some(Instant::now());
@@ -377,6 +382,11 @@ impl LyricsView {
         let fade = self.backdrop.shown_at.map_or(1.0, |at| {
             (at.elapsed().as_secs_f32() / BACKDROP_FADE).min(1.0)
         });
+        for old in self.backdrop.stale.drain(..) {
+            for layer in &old.layers {
+                let _ = window.drop_image(Arc::clone(layer));
+            }
+        }
         if fade >= 1.0
             && let Some(previous) = self.backdrop.previous.take()
         {
@@ -710,7 +720,8 @@ impl Render for LyricsView {
         let at = smooth_pos + LEAD;
         let white = hsla(0.0, 0.0, 1.0, 1.0);
 
-        let mut animating = !still
+        let mut animating = (!still && live.playing)
+            || matches!(status, Some(LyricsStatus::Loading))
             || self
                 .backdrop
                 .shown_at

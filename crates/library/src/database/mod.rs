@@ -331,7 +331,13 @@ impl Database {
 
     /// Applies pending migrations, each in its own transaction.
     fn migrate(mut connection: Connection) -> Result<Self, DatabaseError> {
-        connection.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
+        connection.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA busy_timeout = 5000;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -16000;",
+        )?;
         // Foreign keys stay off while tables are rebuilt so dropping one does not cascade.
         connection.execute_batch("PRAGMA foreign_keys = OFF;")?;
         let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;

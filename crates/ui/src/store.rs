@@ -8,15 +8,16 @@
 // Rust guideline compliant 2026-10-09
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, atomic::Ordering},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use gpui::{AsyncApp, Context, SharedString, Task, WeakEntity};
 use overture_library::{
-    Database, DatabaseError, Library, ScanProgress, TrackId, Watcher, scan, watch,
+    Database, DatabaseError, Library, PlaylistSummary, ScanProgress, StoredSmartPlaylist, TrackId,
+    Watcher, scan, watch,
 };
 use overture_playback::{Analyzer, Change, Controller, PlayerState, Queue};
 use overture_system::{
@@ -96,6 +97,7 @@ pub struct Store {
     watchers: Vec<Watcher>,
     rescan_pending: bool,
     save_pending: bool,
+    last_prioritized: [Option<TrackId>; 2],
     /// Desktop, API, lyrics, theme and cast services; see the child modules.
     shell: shell::Shell,
     /// Playlist details, smart playlists and ratings; see `collections`.
@@ -186,6 +188,7 @@ impl Store {
             watchers: Vec::new(),
             rescan_pending: false,
             save_pending: false,
+            last_prioritized: [None, None],
             shell: shell::Shell::default(),
             collections: Collections::default(),
             auto_rescan: None,
@@ -193,10 +196,6 @@ impl Store {
         };
         store.apply_startup_settings();
         store.player = store.controller.state(&store.library);
-        store.load_playlists();
-        crate::startup::mark("store: playlists");
-        store.load_collections();
-        crate::startup::mark("store: collections");
         store.start_auto_rescan(cx);
         crate::startup::mark("store: watchers");
         store.load(cx);
@@ -647,14 +646,25 @@ impl Store {
             });
         })
         .detach();
-        // Redraws the progress until the scan is done.
+        // Redraws the progress only when counts advance, until the scan is done.
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let mut last = (usize::MAX, usize::MAX);
             loop {
                 cx.background_executor().timer(PROGRESS_INTERVAL).await;
                 let running = this
                     .update(cx, |store, cx| {
-                        cx.notify();
-                        store.scan.is_some()
+                        let Some(scan) = &store.scan else {
+                            return false;
+                        };
+                        let current = (
+                            scan.done.load(Ordering::Relaxed),
+                            scan.total.load(Ordering::Relaxed),
+                        );
+                        if current != last {
+                            last = current;
+                            cx.notify();
+                        }
+                        true
                     })
                     .unwrap_or(false);
                 if !running {
@@ -665,19 +675,62 @@ impl Store {
         .detach();
     }
 
-    /// Loads the stored library, then rescans.
+    /// Loads the stored library, playlists and collections off the UI thread, then rescans.
     fn load(&mut self, cx: &mut Context<Self>) {
+        struct LoadedState {
+            library: Library,
+            playlists: Vec<Playlist>,
+            summaries: Vec<PlaylistSummary>,
+            smart: Vec<StoredSmartPlaylist>,
+            album_ratings: HashMap<(String, String), u8>,
+            artist_ratings: HashMap<String, u8>,
+            offline_tracks: HashSet<TrackId>,
+        }
+        let library_prefs = self.config.library.clone();
         let loading = cx.background_executor().spawn(async move {
             let database = Database::open(&database_file())?;
-            database.tracks().map(Library::new)
+            let library = tuning::shaped(Library::new(database.tracks()?), &library_prefs);
+            library.warm_search_index();
+            let playlists = database
+                .playlists()?
+                .into_iter()
+                .map(|(id, name, tracks)| Playlist {
+                    id,
+                    name: name.into(),
+                    tracks,
+                })
+                .collect();
+            let summaries = database.playlist_summaries()?;
+            let smart = database.smart_playlists()?;
+            let album_ratings = database.album_ratings()?;
+            let artist_ratings = database.artist_ratings()?;
+            let offline_tracks = database.offline_tracks()?;
+            Ok::<_, DatabaseError>(LoadedState {
+                library,
+                playlists,
+                summaries,
+                smart,
+                album_ratings,
+                artist_ratings,
+                offline_tracks,
+            })
         });
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let library = loading.await;
+            let loaded = loading.await;
             crate::startup::mark("library read from database");
             let _ = this.update(cx, |store, cx| {
                 store.loading_library = false;
-                match library {
-                    Ok(library) => store.replace_library(library, cx),
+                match loaded {
+                    Ok(loaded) => {
+                        store.playlists = loaded.playlists;
+                        store.collections.summaries = loaded.summaries;
+                        store.collections.smart = loaded.smart;
+                        store.collections.album_ratings = loaded.album_ratings;
+                        store.collections.artist_ratings = loaded.artist_ratings;
+                        store.collections.offline_tracks = loaded.offline_tracks;
+                        store.collections.revision += 1;
+                        store.apply_shaped_library(loaded.library, cx);
+                    }
                     Err(error) => store.report(&error),
                 }
                 crate::startup::mark("library applied");
@@ -692,12 +745,17 @@ impl Store {
 
     fn replace_library(&mut self, library: Library, cx: &mut Context<Self>) {
         let shaped = tuning::shaped(library, &self.config.library);
+        self.apply_shaped_library(shaped, cx);
+    }
+
+    fn apply_shaped_library(&mut self, shaped: Library, cx: &mut Context<Self>) {
         self.library = Arc::new(
             self.shell
                 .desktop
                 .with_session_tracks(shaped, tuning::grouping(&self.config.library)),
         );
         self.revision += 1;
+        self.last_prioritized = [None, None];
         self.controller.refresh_gains(&self.library);
         self.request_loudness();
         self.player = self.controller.state(&self.library);
@@ -719,12 +777,17 @@ impl Store {
     }
 
     /// Measures the playing and next tracks first, so their level is right early.
-    fn prioritize_loaded(&self) {
+    fn prioritize_loaded(&mut self) {
         if !self.config.normalize_volume {
             return;
         }
+        let loaded = self.controller.loaded();
+        if loaded == self.last_prioritized {
+            return;
+        }
+        self.last_prioritized = loaded;
         // The current track goes in last, so it ends up first.
-        for id in self.controller.loaded().into_iter().rev().flatten() {
+        for id in loaded.into_iter().rev().flatten() {
             if let Some(track) = self
                 .library
                 .index_of(id)
@@ -870,7 +933,7 @@ impl Store {
         cx.notify();
     }
 
-    /// Writes the settings once they stop changing.
+    /// Writes the settings off the UI thread once they stop changing.
     fn save_later(&mut self, cx: &mut Context<Self>) {
         if self.save_pending {
             return;
@@ -878,12 +941,25 @@ impl Store {
         self.save_pending = true;
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             cx.background_executor().timer(SAVE_DELAY).await;
-            let _ = this.update(cx, |store, _| {
-                store.save_pending = false;
-                if let Err(error) = store.config.save() {
+            let snapshot = this
+                .update(cx, |store, _| {
+                    store.save_pending = false;
+                    store.config.clone()
+                })
+                .ok();
+            let Some(config) = snapshot else {
+                return;
+            };
+            let result = cx
+                .background_executor()
+                .spawn(async move { config.save() })
+                .await;
+            if let Err(error) = result {
+                let _ = this.update(cx, |store, cx| {
                     store.error = Some(format!("Cannot save settings: {error}").into());
-                }
-            });
+                    cx.notify();
+                });
+            }
         })
         .detach();
     }

@@ -41,15 +41,13 @@ const SCRUBBER_MIN_NARROW: f32 = 100.0;
 /// Space between the bar's blocks.
 const GAP: f32 = 16.0;
 /// Padding above the bar's content.
-///
-/// The smaller top padding leaves clearance above the seek bar.
-const PAD_TOP: f32 = 6.0;
+const PAD_TOP: f32 = 8.0;
 /// Padding beside the bar's content.
 const PAD_X: f32 = 18.0;
 /// Padding left of the jacket.
 const PAD_LEFT: f32 = 12.0;
 /// Padding below the bar's content.
-const PAD_BOTTOM: f32 = 6.0;
+const PAD_BOTTOM: f32 = 7.0;
 /// Size of the now-playing title.
 const TITLE_TEXT: f32 = 14.5;
 /// Size of the now-playing artist line.
@@ -71,7 +69,7 @@ const ART_CORNER: f32 = 9.0;
 /// Height of the seek bar's row under the controls.
 const SCRUB_ROW: f32 = crate::components::scrubber::SCRUBBER_HEIGHT;
 /// Space between the controls row and the seek bar.
-const ROW_GAP: f32 = 3.0;
+const ROW_GAP: f32 = 10.0;
 /// Height of the divider between playback and panel toggles.
 const DIVIDER: f32 = 20.0;
 
@@ -170,22 +168,28 @@ impl Render for Player {
         let available = f32::from(crate::layout::viewport(window).width) - side_width;
         let fit = Fit::for_width(available);
         let small = available < 720.;
-        let tight = metrics.player <= 86.0;
+        let tight = metrics.player <= 90.0;
         let pad_top = if tight {
-            5.0
-        } else if metrics.player >= 108.0 {
-            7.0
+            6.0
+        } else if metrics.player >= 116.0 {
+            10.0
         } else {
             PAD_TOP
         };
         let pad_bottom = if tight {
-            4.0
-        } else if metrics.player <= 94.0 {
             5.0
+        } else if metrics.player <= 100.0 {
+            6.0
         } else {
             PAD_BOTTOM
         };
-        let row_gap = if metrics.player <= 94.0 { 2.0 } else { ROW_GAP };
+        let row_gap = if tight {
+            6.0
+        } else if metrics.player <= 100.0 {
+            8.0
+        } else {
+            ROW_GAP
+        };
         // Height of the controls row; the seek bar takes the rest of the bar.
         let row = (metrics.player - pad_top - pad_bottom - SCRUB_ROW - row_gap).max(34.0);
         let control = metrics

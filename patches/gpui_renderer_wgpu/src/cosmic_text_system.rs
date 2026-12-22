@@ -47,6 +47,8 @@ struct LoadedFontKey {
 }
 
 struct CosmicTextSystemState {
+    locale: String,
+    embedded_fonts: Vec<Cow<'static, [u8]>>,
     font_system: FontSystem,
     scratch: ShapeBuffer,
     swash_scale_context: ScaleContext,
@@ -59,6 +61,7 @@ struct CosmicTextSystemState {
     font_ids_by_family_cache: FxHashMap<FontKey, SmallVec<[FontId; 4]>>,
     system_font_fallback: String,
     system_fonts_loaded: bool,
+    pending_fallbacks: Vec<(FontId, FontFeatures, FontFallbacks)>,
     missing_glyph_sink: Option<Arc<dyn MissingGlyphSink>>,
 }
 
@@ -145,9 +148,11 @@ impl CosmicTextSystem {
         db.set_monospace_family("Noto Sans Mono");
         db.set_sans_serif_family("Open Sans");
         db.set_serif_family("DejaVu Serif");
-        let font_system = FontSystem::new_with_locale_and_db(locale, db);
+        let font_system = FontSystem::new_with_locale_and_db(locale.clone(), db);
 
         let state = Arc::new(RwLock::new(CosmicTextSystemState {
+            locale,
+            embedded_fonts: Vec::new(),
             font_system,
             scratch: ShapeBuffer::default(),
             swash_scale_context: ScaleContext::new(),
@@ -157,11 +162,13 @@ impl CosmicTextSystem {
             font_ids_by_family_cache: FxHashMap::default(),
             system_font_fallback: system_font_fallback.to_string(),
             system_fonts_loaded: false,
+            pending_fallbacks: Vec::new(),
             missing_glyph_sink: None,
         }));
 
-        // Defer scanning all system fonts until after first frame so startup is not
-        // blocked by thousands of font files on disk.
+        // Defer scanning, parsing and prewarming all system fonts onto a background thread
+        // building a fresh `FontSystem` completely off-lock, then swap it in under a single
+        // sub-millisecond write lock so the UI thread never blocks on 16 MiB CJK TTC parsing.
         let weak = Arc::downgrade(&state);
         let _ = std::thread::Builder::new()
             .name("gpui-system-fonts".to_string())
@@ -170,52 +177,258 @@ impl CosmicTextSystem {
                 let Some(state) = weak.upgrade() else {
                     return;
                 };
-                if state.read().system_fonts_loaded {
-                    return;
-                }
-                let mut sys_db = cosmic_text::fontdb::Database::new();
-                sys_db.load_system_fonts();
-                let faces: Vec<_> = sys_db.faces().cloned().collect();
-                let serif = sys_db
-                    .family_name(&cosmic_text::fontdb::Family::Serif)
-                    .to_string();
-                let sans_serif = sys_db
-                    .family_name(&cosmic_text::fontdb::Family::SansSerif)
-                    .to_string();
-                let monospace = sys_db
-                    .family_name(&cosmic_text::fontdb::Family::Monospace)
-                    .to_string();
-                let cursive = sys_db
-                    .family_name(&cosmic_text::fontdb::Family::Cursive)
-                    .to_string();
-                let fantasy = sys_db
-                    .family_name(&cosmic_text::fontdb::Family::Fantasy)
-                    .to_string();
 
+                let (locale, embedded_fonts, wanted_fallbacks) = {
+                    let guard = state.read();
+                    if guard.system_fonts_loaded {
+                        return;
+                    }
+                    let mut names = Vec::new();
+                    for (_, _, fallbacks) in &guard.pending_fallbacks {
+                        for name in fallbacks.fallback_list() {
+                            if !names.iter().any(|existing: &String| existing == name) {
+                                names.push(name.clone());
+                            }
+                        }
+                    }
+                    (guard.locale.clone(), guard.embedded_fonts.clone(), names)
+                };
+                let embedded_count = embedded_fonts.len();
+
+                // Build the combined database (embedded + system) and parse every embedded
+                // and fallback face 100% off-lock.
+                let mut new_db = cosmic_text::fontdb::Database::new();
+                new_db.set_monospace_family("Noto Sans Mono");
+                new_db.set_sans_serif_family("Open Sans");
+                new_db.set_serif_family("DejaVu Serif");
+                for bytes in embedded_fonts {
+                    new_db.load_font_source(cosmic_text::fontdb::Source::Binary(Arc::new(bytes)));
+                }
+                let embedded_face_ids: Vec<cosmic_text::fontdb::ID> =
+                    new_db.faces().map(|face| face.id).collect();
+                new_db.load_system_fonts();
+
+                let mut new_fs = FontSystem::new_with_locale_and_db(locale, new_db);
+
+                // Pre-parse all embedded faces and collect their match attributes off-lock.
+                let mut embedded_match_specs: Vec<(SharedString, Stretch, Style, Weight)> =
+                    Vec::new();
+                let mut distinct_styles: Vec<(Stretch, Style, Weight)> = Vec::new();
+                for face_id in embedded_face_ids {
+                    let _ = new_fs.get_font(face_id, Weight::NORMAL);
+                    if let Some(face) = new_fs.db().face(face_id) {
+                        if let Some((family_name, _)) = face.families.first() {
+                            embedded_match_specs.push((
+                                SharedString::from(family_name.clone()),
+                                face.stretch,
+                                face.style,
+                                face.weight,
+                            ));
+                        }
+                        let style_key = (face.stretch, face.style, face.weight);
+                        if !distinct_styles.contains(&style_key) {
+                            distinct_styles.push(style_key);
+                        }
+                    }
+                }
+
+                // Pre-parse all wanted fallback faces off-lock (this is where large CJK TTC
+                // tables are parsed, with zero contention on the UI thread).
+                let mut preloaded_fallbacks: FxHashMap<
+                    String,
+                    (
+                        cosmic_text::fontdb::ID,
+                        Arc<CosmicTextFont>,
+                        bool,
+                        SharedString,
+                    ),
+                > = FxHashMap::default();
+                for name in &wanted_fallbacks {
+                    let query = cosmic_text::fontdb::Query {
+                        families: &[cosmic_text::fontdb::Family::Name(name)],
+                        weight: Weight::NORMAL,
+                        stretch: Stretch::Normal,
+                        style: Style::Normal,
+                    };
+                    let Some(db_id) = new_fs.db().query(&query) else {
+                        continue;
+                    };
+                    let Some(font) = new_fs.get_font(db_id, Weight::NORMAL) else {
+                        continue;
+                    };
+                    let color = has_color_glyphs(&font, new_fs.db(), db_id);
+                    let resolved_family = new_fs
+                        .db()
+                        .face(db_id)
+                        .and_then(|face| face.families.first())
+                        .map(|(family, _)| SharedString::from(family.clone()))
+                        .unwrap_or_else(|| SharedString::from(name.clone()));
+                    preloaded_fallbacks.insert(name.clone(), (db_id, font, color, resolved_family));
+                }
+
+                // Prewarm cosmic-text's `font_matches_cache` off-lock for all embedded faces
+                // and every preloaded fallback family across all embedded weights/styles.
+                for (family, stretch, style, weight) in &embedded_match_specs {
+                    let attrs = Attrs::new()
+                        .family(Family::Name(family))
+                        .stretch(*stretch)
+                        .style(*style)
+                        .weight(*weight);
+                    new_fs.get_font_matches(&attrs);
+                }
+                for (_, _, _, fb_family) in preloaded_fallbacks.values() {
+                    for &(stretch, style, weight) in &distinct_styles {
+                        let attrs = Attrs::new()
+                            .family(Family::Name(fb_family))
+                            .stretch(stretch)
+                            .style(style)
+                            .weight(weight);
+                        new_fs.get_font_matches(&attrs);
+                    }
+                }
+
+                // Swap the ready `FontSystem` in under a single brief write lock.
                 let mut guard = state.write();
                 if guard.system_fonts_loaded {
                     return;
                 }
-                let db = guard.font_system.db_mut();
-                for face in faces {
-                    db.push_face_info(face);
+
+                // In the rare event more embedded fonts were added while building off-lock,
+                // load them into `new_fs` before remapping IDs.
+                if guard.embedded_fonts.len() > embedded_count {
+                    let extras: Vec<_> = guard.embedded_fonts[embedded_count..].to_vec();
+                    let db = new_fs.db_mut();
+                    for bytes in extras {
+                        db.load_font_source(cosmic_text::fontdb::Source::Binary(Arc::new(bytes)));
+                    }
+                    let extra_ids: Vec<_> = new_fs
+                        .db()
+                        .faces()
+                        .filter(|face| matches!(face.source, cosmic_text::fontdb::Source::Binary(_)))
+                        .map(|face| face.id)
+                        .collect();
+                    for id in extra_ids {
+                        let _ = new_fs.get_font(id, Weight::NORMAL);
+                    }
                 }
-                if !serif.is_empty() {
-                    db.set_serif_family(serif);
+
+                // Map old fontdb IDs (all embedded faces) to their corresponding IDs in `new_fs`.
+                let mut new_by_signature: FxHashMap<
+                    (String, u32, Weight, Style, Stretch),
+                    cosmic_text::fontdb::ID,
+                > = FxHashMap::default();
+                for face in new_fs.db().faces() {
+                    if matches!(face.source, cosmic_text::fontdb::Source::Binary(_)) {
+                        new_by_signature
+                            .entry((
+                                face.post_script_name.clone(),
+                                face.index,
+                                face.weight,
+                                face.style,
+                                face.stretch,
+                            ))
+                            .or_insert(face.id);
+                    }
                 }
-                if !sans_serif.is_empty() {
-                    db.set_sans_serif_family(sans_serif);
+
+                let mut id_map: FxHashMap<cosmic_text::fontdb::ID, cosmic_text::fontdb::ID> =
+                    FxHashMap::default();
+                for face in guard.font_system.db().faces() {
+                    if let Some(&new_id) = new_by_signature.get(&(
+                        face.post_script_name.clone(),
+                        face.index,
+                        face.weight,
+                        face.style,
+                        face.stretch,
+                    )) {
+                        id_map.insert(face.id, new_id);
+                    }
                 }
-                if !monospace.is_empty() {
-                    db.set_monospace_family(monospace);
+
+                // Remap every already-loaded face in place so existing GPUI `FontId`s stay valid.
+                for loaded in &mut guard.loaded_fonts {
+                    let old_id = loaded.font.id();
+                    if let Some(&new_id) = id_map.get(&old_id)
+                        && let Some(new_font) = new_fs.get_font(new_id, Weight::NORMAL)
+                    {
+                        loaded.font = new_font;
+                    }
                 }
-                if !cursive.is_empty() {
-                    db.set_cursive_family(cursive);
+                let old_keys = std::mem::take(&mut guard.loaded_font_ids_by_key);
+                for (mut key, font_id) in old_keys {
+                    if let Some(&new_id) = id_map.get(&key.database_id) {
+                        key.database_id = new_id;
+                    }
+                    guard.loaded_font_ids_by_key.insert(key, font_id);
                 }
-                if !fantasy.is_empty() {
-                    db.set_fantasy_family(fantasy);
+
+                guard.font_system = new_fs;
+
+                // Attach preloaded fallback chains without parsing any font files under lock.
+                let pending = std::mem::take(&mut guard.pending_fallbacks);
+                let mut resolved_chains: FxHashMap<
+                    (FontFeatures, FontFallbacks),
+                    Arc<[(FontId, SharedString)]>,
+                > = FxHashMap::default();
+                for (font_id, features, fallbacks) in pending {
+                    let chain_key = (features.clone(), fallbacks.clone());
+                    let chain = if let Some(existing) = resolved_chains.get(&chain_key) {
+                        Arc::clone(existing)
+                    } else {
+                        let mut chain_vec: Vec<(FontId, SharedString)> = Vec::new();
+                        let cosmic_features =
+                            cosmic_font_features(&features).unwrap_or_default();
+                        for fallback_name in fallbacks.fallback_list() {
+                            if let Some((db_id, font, color, resolved_family)) =
+                                preloaded_fallbacks.get(fallback_name)
+                            {
+                                let key = LoadedFontKey {
+                                    database_id: *db_id,
+                                    font: FontKey::new(
+                                        SharedString::from(fallback_name.clone()),
+                                        features.clone(),
+                                        None,
+                                    ),
+                                };
+                                let fb_id = if let Some(&existing_id) =
+                                    guard.loaded_font_ids_by_key.get(&key)
+                                {
+                                    existing_id
+                                } else {
+                                    let new_font_id = FontId(guard.loaded_fonts.len());
+                                    guard.loaded_fonts.push(LoadedFont {
+                                        font: Arc::clone(font),
+                                        features: cosmic_features.clone(),
+                                        has_color_glyphs: *color,
+                                        user_fallback_chain: Arc::from(Vec::new()),
+                                    });
+                                    guard.loaded_font_ids_by_key.insert(key, new_font_id);
+                                    new_font_id
+                                };
+                                chain_vec.push((fb_id, resolved_family.clone()));
+                            } else if let std::result::Result::Ok(Some(fb_id)) =
+                                guard.load_fallback_face(fallback_name, &features)
+                            {
+                                let db_id = guard.loaded_fonts[fb_id.0].font.id();
+                                if let Some(face) = guard.font_system.db().face(db_id)
+                                    && let Some(family) = face.families.first()
+                                {
+                                    chain_vec.push((fb_id, SharedString::from(family.0.clone())));
+                                }
+                            }
+                        }
+                        let built: Arc<[(FontId, SharedString)]> = Arc::from(chain_vec);
+                        resolved_chains.insert(chain_key, Arc::clone(&built));
+                        built
+                    };
+                    if let Some(loaded) = guard.loaded_fonts.get_mut(font_id.0) {
+                        loaded.user_fallback_chain = chain;
+                    }
                 }
-                guard.font_ids_by_family_cache.clear();
+
+                guard
+                    .font_ids_by_family_cache
+                    .retain(|_, ids| !ids.is_empty());
                 guard.system_fonts_loaded = true;
             });
 
@@ -223,12 +436,15 @@ impl CosmicTextSystem {
     }
 
     pub fn new_without_system_fonts(system_font_fallback: &str) -> Self {
+        let locale = "en-US".to_string();
         let font_system = FontSystem::new_with_locale_and_db(
-            "en-US".to_string(),
+            locale.clone(),
             cosmic_text::fontdb::Database::new(),
         );
 
         Self(Arc::new(RwLock::new(CosmicTextSystemState {
+            locale,
+            embedded_fonts: Vec::new(),
             font_system,
             scratch: ShapeBuffer::default(),
             swash_scale_context: ScaleContext::new(),
@@ -238,6 +454,7 @@ impl CosmicTextSystem {
             font_ids_by_family_cache: FxHashMap::default(),
             system_font_fallback: system_font_fallback.to_string(),
             system_fonts_loaded: true,
+            pending_fallbacks: Vec::new(),
             missing_glyph_sink: None,
         })))
     }
@@ -253,9 +470,24 @@ impl PlatformTextSystem for CosmicTextSystem {
     }
 
     fn all_font_names(&self) -> Vec<String> {
-        let mut result = self
-            .0
-            .read()
+        let state = self.0.read();
+        if !state.system_fonts_loaded {
+            let mut result = state
+                .loaded_fonts
+                .iter()
+                .filter_map(|loaded| {
+                    state
+                        .font_system
+                        .db()
+                        .face(loaded.font.id())
+                        .and_then(|face| face.families.first().map(|family| family.0.clone()))
+                })
+                .collect_vec();
+            result.sort_unstable();
+            result.dedup();
+            return result;
+        }
+        let mut result = state
             .font_system
             .db()
             .faces()
@@ -289,7 +521,20 @@ impl PlatformTextSystem for CosmicTextSystem {
 
     fn prewarm_fonts(&self, font_ids: &[FontId]) {
         for &font_id in font_ids {
-            self.0.write().prewarm_fonts(&[font_id]);
+            let Some(properties) = self.0.read().font_match_properties(font_id) else {
+                continue;
+            };
+            {
+                let mut guard = self.0.write();
+                let primary_attributes =
+                    properties.attributes(font_id, &properties.primary_family_name);
+                guard.font_system.get_font_matches(&primary_attributes);
+            }
+            for (fallback_id, fallback_name) in &*properties.fallback_chain {
+                let mut guard = self.0.write();
+                let fallback_attributes = properties.attributes(*fallback_id, fallback_name);
+                guard.font_system.get_font_matches(&fallback_attributes);
+            }
         }
     }
 
@@ -390,27 +635,15 @@ impl CosmicTextSystemState {
         })
     }
 
-    fn prewarm_fonts(&mut self, font_ids: &[FontId]) {
-        for &font_id in font_ids {
-            let Some(properties) = self.font_match_properties(font_id) else {
-                continue;
-            };
-            let primary_attributes =
-                properties.attributes(font_id, &properties.primary_family_name);
-            self.font_system.get_font_matches(&primary_attributes);
-
-            for (fallback_id, fallback_name) in &*properties.fallback_chain {
-                let fallback_attributes = properties.attributes(*fallback_id, fallback_name);
-                self.font_system.get_font_matches(&fallback_attributes);
-            }
-        }
-    }
-
     #[profiling::function]
     fn add_fonts(&mut self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
+        if fonts.is_empty() {
+            return Ok(());
+        }
         self.font_ids_by_family_cache.clear();
         let db = self.font_system.db_mut();
         for bytes in fonts {
+            self.embedded_fonts.push(bytes.clone());
             db.load_font_source(cosmic_text::fontdb::Source::Binary(Arc::new(bytes)));
         }
         Ok(())
@@ -445,18 +678,38 @@ impl CosmicTextSystemState {
             .font_system
             .get_font(database_id, Weight::NORMAL)
             .context("Could not load font")?;
-        if font.as_swash().charmap().map('m') == 0 {
-            return Ok(None);
-        }
+        let has_color = has_color_glyphs(&font, self.font_system.db(), database_id);
         let font_id = FontId(self.loaded_fonts.len());
         self.loaded_fonts.push(LoadedFont {
             font,
             features: cosmic_font_features(features)?,
-            has_color_glyphs: has_color_glyphs(self.font_system.db(), database_id),
+            has_color_glyphs: has_color,
             user_fallback_chain: Arc::from(Vec::new()),
         });
         self.loaded_font_ids_by_key.insert(key, font_id);
         Ok(Some(font_id))
+    }
+
+    fn build_fallback_chain(
+        &mut self,
+        features: &FontFeatures,
+        fallbacks: &FontFallbacks,
+    ) -> Arc<[(FontId, SharedString)]> {
+        let mut chain: Vec<(FontId, SharedString)> = Vec::new();
+        for fallback_name in fallbacks.fallback_list() {
+            let std::result::Result::Ok(Some(fb_id)) =
+                self.load_fallback_face(fallback_name, features)
+            else {
+                continue;
+            };
+            let db_id = self.loaded_fonts[fb_id.0].font.id();
+            if let Some(face) = self.font_system.db().face(db_id)
+                && let Some(family) = face.families.first()
+            {
+                chain.push((fb_id, SharedString::from(family.0.clone())));
+            }
+        }
+        Arc::from(chain)
     }
 
     #[profiling::function]
@@ -477,19 +730,7 @@ impl CosmicTextSystemState {
         // settings still lets the primary family load.
         let user_fallback_chain: Arc<[(FontId, SharedString)]> = match fallbacks {
             Some(fallbacks) if !fallbacks.fallback_list().is_empty() => {
-                let mut chain: Vec<(FontId, SharedString)> = Vec::new();
-                for fallback_name in fallbacks.fallback_list() {
-                    let Some(fb_id) = self.load_fallback_face(fallback_name, features)? else {
-                        continue;
-                    };
-                    let db_id = self.loaded_fonts[fb_id.0].font.id();
-                    if let Some(face) = self.font_system.db().face(db_id)
-                        && let Some(family) = face.families.first()
-                    {
-                        chain.push((fb_id, SharedString::from(family.0.clone())));
-                    }
-                }
-                Arc::from(chain)
+                self.build_fallback_chain(features, fallbacks)
             }
             _ => Arc::from(Vec::new()),
         };
@@ -582,15 +823,26 @@ impl CosmicTextSystemState {
                 continue;
             };
 
+            let has_color = has_color_glyphs(&font, self.font_system.db(), database_id);
             let font_id = FontId(self.loaded_fonts.len());
             loaded_font_ids.push(font_id);
             self.loaded_fonts.push(LoadedFont {
                 font,
                 features: cosmic_features.clone(),
-                has_color_glyphs: has_color_glyphs(self.font_system.db(), database_id),
+                has_color_glyphs: has_color,
                 user_fallback_chain: Arc::clone(&user_fallback_chain),
             });
             self.loaded_font_ids_by_key.insert(key, font_id);
+        }
+
+        if !self.system_fonts_loaded
+            && let Some(fallbacks) = fallbacks
+            && !fallbacks.fallback_list().is_empty()
+        {
+            for &font_id in &loaded_font_ids {
+                self.pending_fallbacks
+                    .push((font_id, features.clone(), fallbacks.clone()));
+            }
         }
 
         Ok(loaded_font_ids)
@@ -728,11 +980,12 @@ impl CosmicTextSystemState {
                 .font_system
                 .get_font(id, cosmic_text::Weight::NORMAL)
                 .context("failed to get fallback font from cosmic-text font system")?;
+            let has_color = has_color_glyphs(&font, self.font_system.db(), id);
             let font_id = FontId(self.loaded_fonts.len());
             self.loaded_fonts.push(LoadedFont {
                 font,
                 features: CosmicFontFeatures::new(),
-                has_color_glyphs: has_color_glyphs(self.font_system.db(), id),
+                has_color_glyphs: has_color,
                 user_fallback_chain: Arc::from(Vec::new()),
             });
 
@@ -1334,16 +1587,18 @@ fn face_info_into_properties(
     }
 }
 
-fn has_color_glyphs(db: &cosmic_text::fontdb::Database, id: cosmic_text::fontdb::ID) -> bool {
-    db.with_face_data(id, |data, face_index| {
-        ttf_parser::Face::parse(data, face_index)
-            .map(|face| {
-                let tables = face.tables();
-                tables.colr.is_some() || tables.cbdt.is_some() || tables.sbix.is_some()
-            })
-            .unwrap_or(false)
-    })
-    .unwrap_or(false)
+fn has_color_glyphs(
+    font: &CosmicTextFont,
+    db: &cosmic_text::fontdb::Database,
+    id: cosmic_text::fontdb::ID,
+) -> bool {
+    let face_index = db.face(id).map_or(0, |face| face.index);
+    ttf_parser::Face::parse(font.data(), face_index)
+        .map(|face| {
+            let tables = face.tables();
+            tables.colr.is_some() || tables.cbdt.is_some() || tables.sbix.is_some()
+        })
+        .unwrap_or(false)
 }
 
 #[cfg(test)]

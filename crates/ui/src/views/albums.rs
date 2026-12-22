@@ -4,19 +4,18 @@
 
 use std::{cmp::Reverse, rc::Rc, sync::Arc, time::Instant};
 
-use gpui::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
-use gpui::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
+use gpui::component::menu::ContextMenuExt as _;
 use gpui::{
     AnyElement, App, Context, Entity, InteractiveElement as _, IntoElement, ListAlignment,
     ListOffset, ListState, MouseButton, MouseDownEvent, ParentElement as _, Pixels, Point, Render,
     ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, list,
-    phi, prelude::FluentBuilder as _, px,
+    prelude::FluentBuilder as _, px,
 };
 use overture_library::{AlbumId, Library};
 use overture_system::DockSide;
 
 use crate::{
-    assets::{Icon, icon},
+    assets::Icon,
     components::{
         album_panel::{
             ACTION_EDGE, CLOSE_EDGE, CLOSE_GLYPH, CLOSE_INSET, Layout, OnPage, PanelSpec,
@@ -29,14 +28,22 @@ use crate::{
         menus::album_menu,
         pointer::{Measured, capture, measure},
     },
-    covers::{Quality, album_artwork, album_cover},
+    covers::{Quality, album_artwork, album_cover, preload},
     layout::{content_width, window_height},
     nav::{Route, Router},
     store::Store,
     theme::palette,
-    tokens::{PAGE_BOTTOM, PAGE_TOP, RADIUS_CARD, RADIUS_COVER, TEXT},
-    views::page::{Grid, albums, grid_row, header},
+    tokens::{PAGE_BOTTOM, PAGE_TOP, RADIUS_CARD, RADIUS_COVER},
+    views::page::{CARD_BLEED, Grid, albums, direction_button, grid_row, header, sort_dropdown},
 };
+
+const ALBUM_SORTS: &[(&str, AlbumSort)] = &[
+    ("Artist", AlbumSort::Artist),
+    ("Title", AlbumSort::Title),
+    ("Year", AlbumSort::Year),
+    ("Recently added", AlbumSort::Added),
+    ("Recently played", AlbumSort::Played),
+];
 
 /// A card for album `album` with `subtitle` under its title.
 #[expect(
@@ -44,7 +51,7 @@ use crate::{
     reason = "a card needs its data, its handlers and the frame"
 )]
 pub fn album_card(
-    library: &Arc<Library>,
+    library: &Library,
     album: usize,
     width: f32,
     subtitle: SharedString,
@@ -63,8 +70,8 @@ pub fn album_card(
     let tracks: Arc<[usize]> = entry.tracks.clone().into();
     let open_tracks = Arc::clone(&tracks);
     let open_store = store.clone();
-    let (menu_store, menu_router, menu_library) =
-        (store.clone(), router.clone(), Arc::clone(library));
+    let (menu_store, menu_router) = (store.clone(), router.clone());
+    let art_edge = (width - 2.0 * CARD_BLEED).max(40.0);
     card(
         Card {
             id: ("album", album).into(),
@@ -72,7 +79,7 @@ pub fn album_card(
                 library,
                 album,
                 // Sharp at any column count and interface size, no larger than needed.
-                Quality::for_physical_edge(width * window.scale_factor()),
+                Quality::for_physical_edge(art_edge * window.scale_factor()),
                 window,
                 cx,
             ),
@@ -135,8 +142,9 @@ pub fn album_card(
             view.pending_open = None;
         });
     })
-    .context_menu(move |popup, _, _| {
-        album_menu(popup, &menu_store, &menu_router, &menu_library, id)
+    .context_menu(move |popup, _, cx| {
+        let library = Arc::clone(&menu_store.read(cx).library);
+        album_menu(popup, &menu_store, &menu_router, &library, id)
     })
     .into_any_element()
 }
@@ -869,98 +877,45 @@ impl AlbumsView {
         self.last_route = route;
         let sort = self.sort;
         let descending = self.descending;
-        let sort_label = match sort {
-            AlbumSort::Artist => "Artist",
-            AlbumSort::Title => "Title",
-            AlbumSort::Year => "Year",
-            AlbumSort::Added => "Recently added",
-            AlbumSort::Played => "Recently played",
-        };
         let sort_view = cx.entity();
-        // Styled like the direction pill beside it: same fill, padding, type and icon size.
-        let sort_button = Button::new("albums-sort")
-            .custom(
-                ButtonCustomVariant::new(cx)
-                    .foreground(palette.fg)
-                    .hover(palette.bg4)
-                    .active(palette.bg4),
-            )
-            .bg(palette.bg3)
-            .h_auto()
-            .px(px(14.0))
-            .py(px(9.0))
-            .rounded_full()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .text_size(crate::layout::font(TEXT))
-                    .line_height(phi())
-                    .child(icon(Icon::CaretDown, 16.0, palette.fg))
-                    .child(format!("Sort: {sort_label}")),
-            )
-            .dropdown_menu(move |mut menu, _, _| {
-                for (label, option) in [
-                    ("Artist", AlbumSort::Artist),
-                    ("Title", AlbumSort::Title),
-                    ("Year", AlbumSort::Year),
-                    ("Recently added", AlbumSort::Added),
-                    ("Recently played", AlbumSort::Played),
-                ] {
-                    let view = sort_view.clone();
-                    menu = menu.item(PopupMenuItem::new(label).checked(option == sort).on_click(
-                        move |_, _, cx| {
-                            view.update(cx, |view, cx| {
-                                view.sort = option;
-                                view.list.scroll_to(ListOffset::default());
-                                cx.notify();
-                            })
-                        },
-                    ));
-                }
-                menu
-            });
+        let sort_button = sort_dropdown(
+            "albums-sort",
+            sort,
+            ALBUM_SORTS,
+            move |option, cx| {
+                sort_view.update(cx, |view, cx| {
+                    view.sort = option;
+                    view.list.scroll_to(ListOffset::default());
+                    cx.notify();
+                });
+            },
+            &palette,
+            cx,
+        );
         let direction_view = cx.entity();
-        let direction_button = div()
-            .id("albums-sort-direction")
-            .px(px(14.0))
-            .py(px(9.0))
-            .flex()
-            .items_center()
-            .gap(px(8.0))
-            .rounded_full()
-            .bg(palette.bg3)
-            .text_color(palette.fg)
-            .cursor_pointer()
-            .hover(|style| style.bg(palette.bg4))
+        let direction_button = direction_button("albums-sort-direction", descending, &palette)
             .on_click(move |_, _, cx| {
                 direction_view.update(cx, |view, cx| {
                     view.descending = !view.descending;
                     view.list.scroll_to(ListOffset::default());
                     cx.notify();
-                })
-            })
-            .child(icon(
-                if descending {
-                    Icon::SortDescending
-                } else {
-                    Icon::SortAscending
-                },
-                16.0,
-                palette.fg,
-            ))
-            .child(if descending {
-                "Descending"
-            } else {
-                "Ascending"
+                });
             });
         let (store, router) = (self.store.clone(), self.router.clone());
         let view = cx.entity();
         let order = Arc::clone(&self.order);
         let rows = list(self.list.clone(), move |row, window, cx| {
+            let library = Arc::clone(&store.read(cx).library);
             let from = row * grid.columns;
             let to = (from + grid.columns).min(count);
+            // Prefetch 2 rows ahead so fast scrolling hits warm GPU textures.
+            let art_edge = (grid.card - 2.0 * CARD_BLEED).max(40.0);
+            let quality = Quality::for_physical_edge(art_edge * window.scale_factor());
+            let ahead_from = ((row + 1) * grid.columns).min(count);
+            let ahead_to = ((row + 3) * grid.columns).min(count);
+            for &album in &order[ahead_from..ahead_to] {
+                preload(&library, album, quality, cx);
+            }
             let cards = (from..to)
                 .map(|position| {
                     let album = order[position];

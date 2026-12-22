@@ -3,7 +3,7 @@
 
 // Rust guideline compliant 2026-10-09
 
-use std::{f32::consts::TAU, time::Instant};
+use std::{f32::consts::TAU, sync::LazyLock, time::Instant};
 
 use gpui::{
     App, Context, Entity, Hsla, IntoElement, ParentElement as _, Render, Styled as _, Window, div,
@@ -190,7 +190,15 @@ const DOT_SPACING: f32 = 13.0;
 /// Radius of the smallest and the largest dot.
 const DOT_RADII: (f32, f32) = (0.8, 2.3);
 /// Sides of the polygon drawn for a dot; round enough at these sizes.
-const DOT_SIDES: u8 = 10;
+const DOT_SIDES: usize = 10;
+/// Unit-circle vertices for a dot polygon, computed once.
+static DOT_UNIT: LazyLock<[(f32, f32); DOT_SIDES]> = LazyLock::new(|| {
+    std::array::from_fn(|side| {
+        #[expect(clippy::cast_precision_loss, reason = "DOT_SIDES is tiny")]
+        let angle = TAU * side as f32 / DOT_SIDES as f32;
+        (angle.cos(), angle.sin())
+    })
+});
 /// Drift in pixels per second in silence, and what the loudest music adds to it.
 const DRIFT: (f32, f32) = (16.0, 72.0);
 /// Seconds the drift takes to follow a change, so pausing glides the dots to a halt.
@@ -379,21 +387,17 @@ impl Render for Dots {
             |_, _, _| (),
             move |bounds, (), window, _| {
                 let size = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+                let unit = &*DOT_UNIT;
+                let mut corners = [gpui::point(px(0.), px(0.)); DOT_SIDES];
                 for index in 0..dot_count(size.0) {
                     let dot = dot(index, drift.travel, drift.level, size);
                     if dot.alpha < 0.02 {
                         continue;
                     }
-                    let corners: Vec<_> = (0..DOT_SIDES)
-                        .map(|side| {
-                            let angle = TAU * f32::from(side) / f32::from(DOT_SIDES);
-                            bounds.origin
-                                + gpui::point(
-                                    px(dot.x + dot.radius * angle.cos()),
-                                    px(dot.y + dot.radius * angle.sin()),
-                                )
-                        })
-                        .collect();
+                    for (slot, &(cos, sin)) in corners.iter_mut().zip(unit) {
+                        *slot = bounds.origin
+                            + gpui::point(px(dot.x + dot.radius * cos), px(dot.y + dot.radius * sin));
+                    }
                     let mut path = gpui::PathBuilder::fill();
                     path.add_polygon(&corners, true);
                     if let Ok(path) = path.build() {

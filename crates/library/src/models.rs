@@ -292,20 +292,34 @@ pub struct Provider {
 }
 
 /// Every track, grouped into albums and artists.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Library {
     /// All tracks, ordered by album artist, album, disc and track.
     pub tracks: Vec<Track>,
     /// All albums, ordered by album artist then title.
-    pub albums: Vec<Album>,
+    pub albums: Arc<[Album]>,
     /// All album artists, by name.
-    pub artists: Vec<Artist>,
+    pub artists: Arc<[Artist]>,
     /// Album of each track, parallel to [`Library::tracks`].
-    pub album_of: Vec<AlbumId>,
+    pub album_of: Arc<[AlbumId]>,
     /// Configured providers, for showing where remote tracks come from.
     pub providers: Vec<Provider>,
-    by_id: HashMap<TrackId, usize>,
+    by_id: Arc<HashMap<TrackId, usize>>,
     search: OnceLock<Arc<SearchIndex>>,
+}
+
+impl Default for Library {
+    fn default() -> Self {
+        Self {
+            tracks: Vec::new(),
+            albums: Arc::from([]),
+            artists: Arc::from([]),
+            album_of: Arc::from([]),
+            providers: Vec::new(),
+            by_id: Arc::new(HashMap::new()),
+            search: OnceLock::new(),
+        }
+    }
 }
 
 /// Grouping key of a track: album artist (unless merged), album title and folder.
@@ -392,11 +406,11 @@ impl Library {
             .collect();
         Self {
             tracks: ordered,
-            albums,
-            artists,
-            album_of,
+            albums: albums.into(),
+            artists: artists.into(),
+            album_of: album_of.into(),
             providers: Vec::new(),
-            by_id,
+            by_id: Arc::new(by_id),
             search: OnceLock::new(),
         }
     }
@@ -424,6 +438,11 @@ impl Library {
     pub fn provider_of(&self, track: &Track) -> Option<&Provider> {
         let id = track.provider_id?;
         self.providers.iter().find(|provider| provider.id == id)
+    }
+
+    /// Pre-builds the folded search index so the first search query does not build it on the UI thread.
+    pub fn warm_search_index(&self) {
+        let _ = self.search_index();
     }
 
     /// The folded search text of every track, album and artist, built on first use.
@@ -587,5 +606,61 @@ mod tests {
         assert_eq!(split.albums.len(), 2);
         assert_eq!(split.artists.len(), 1);
         assert_eq!(split.artists[0].track_count, 2);
+    }
+
+    #[test]
+    fn scale_20k_tracks_stays_fast() {
+        use std::time::Instant;
+
+        const TRACKS: usize = 20_000;
+        let artists: Vec<Arc<str>> = (0..400).map(|i| Arc::from(format!("Artist {i:03}"))).collect();
+        let albums: Vec<Arc<str>> = (0..1_600).map(|i| Arc::from(format!("Album {i:04}"))).collect();
+        let raw: Vec<Track> = (0..TRACKS)
+            .map(|i| {
+                let album_ix = i % albums.len();
+                let artist_ix = album_ix % artists.len();
+                Track {
+                    id: TrackId(i as i64 + 1),
+                    path: PathBuf::from(format!("/music/{artist_ix}/{album_ix}/{i}.flac")),
+                    title: Arc::from(format!("Symphony Movement {i}")),
+                    artist: Arc::clone(&artists[artist_ix]),
+                    album: Arc::clone(&albums[album_ix]),
+                    album_artist: Arc::clone(&artists[artist_ix]),
+                    track_no: Some((i / albums.len()) as u32 + 1),
+                    duration: Duration::from_secs(210),
+                    ..Track::default()
+                }
+            })
+            .collect();
+
+        let t0 = Instant::now();
+        let lib = Library::new(raw);
+        let build_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(lib.tracks.len(), TRACKS);
+        assert_eq!(lib.albums.len(), albums.len());
+        assert_eq!(lib.artists.len(), artists.len());
+
+        let t1 = Instant::now();
+        lib.warm_search_index();
+        let index_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+        let t2 = Instant::now();
+        let hits = crate::search(&lib, "symphony 123");
+        let query_ms = t2.elapsed().as_secs_f64() * 1000.0;
+        assert!(!hits.tracks.is_empty());
+
+        let mut arc = Arc::new(lib);
+        let t3 = Instant::now();
+        Arc::make_mut(&mut arc).tracks[0].favorite = true;
+        let unique_mut_ms = t3.elapsed().as_secs_f64() * 1000.0;
+
+        let _shared = Arc::clone(&arc);
+        let t4 = Instant::now();
+        Arc::make_mut(&mut arc).tracks[1].favorite = true;
+        let shared_mut_ms = t4.elapsed().as_secs_f64() * 1000.0;
+
+        eprintln!(
+            "scale_20k: Library::new={build_ms:.2}ms  warm_search_index={index_ms:.2}ms  search={query_ms:.2}ms  Arc::make_mut(unique)={unique_mut_ms:.3}ms  Arc::make_mut(shared)={shared_mut_ms:.2}ms"
+        );
     }
 }

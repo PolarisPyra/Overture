@@ -6,11 +6,12 @@ mod cards;
 mod smart_dialog;
 mod workspace;
 
-use std::{path::PathBuf, rc::Rc, sync::Arc};
+use std::{collections::HashMap, path::PathBuf, rc::Rc, sync::Arc};
 
 use gpui::{
     AnyElement, App, Context, Entity, IntoElement, ParentElement as _, PathPromptOptions, Render,
-    ScrollHandle, StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    ScrollHandle, StatefulInteractiveElement as _, Styled as _, UniformListScrollHandle, Window,
+    div, px,
 };
 use overture_library::{PlaylistSummary, StoredSmartPlaylist, playlist_io::PlaylistFormat};
 
@@ -54,6 +55,7 @@ pub struct PlaylistsView {
     rankings: Option<workspace::Rankings>,
     overview_scroll: ScrollHandle,
     table: TrackTable,
+    route_scrolls: HashMap<Route, UniformListScrollHandle>,
     last_route: Option<Route>,
     smart_cache: Option<SmartEvalCache>,
 }
@@ -76,6 +78,7 @@ impl PlaylistsView {
             rankings: None,
             overview_scroll: ScrollHandle::new(),
             table: TrackTable::new(cx),
+            route_scrolls: HashMap::new(),
             last_route: None,
             smart_cache: None,
         }

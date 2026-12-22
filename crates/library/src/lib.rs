@@ -30,7 +30,9 @@ mod tags;
 mod text;
 mod watcher;
 
-pub use artwork::{Cover, cover_for, folder_cover, has_cover, load_cover};
+pub use artwork::{
+    Cover, cover_for, folder_cover, has_cover, invalidate_cover_cache, load_cover,
+};
 pub use database::{
     ArtistInfo, CacheState, Database, DatabaseError, OfflineEntry, OfflineRule, OfflineSource,
     PlayEnd, PlayId, PlayRecord, Playlist, PlaylistSummary, RadioStation, Repeat, ResumeKey,

@@ -266,11 +266,15 @@ pub struct LibraryPage {
     store: Entity<Store>,
     router: Entity<Router>,
     settings_scroll: gpui::ScrollHandle,
-    list: UniformListScrollHandle,
-    last_route: Option<Route>,
+    songs_list: UniformListScrollHandle,
+    search_list: UniformListScrollHandle,
     settings_section: usize,
     /// Whether the albums-per-row slider is being dragged.
     columns_drag: Rc<Cell<bool>>,
+    /// Cached `(0..tracks.len())` slice, keyed by library revision.
+    all_tracks: Option<(u64, Arc<[usize]>)>,
+    /// Cached search result track indices, keyed by `(revision, query)`.
+    search_cache: Option<(u64, String, Arc<[usize]>)>,
     /// The last tracks sorted for the songs table: input, sort, revision, output.
     sorted: Option<SortedTracks>,
     /// Serial of the last [`crate::nav::Reveal`] the songs table scrolled to.
@@ -306,19 +310,34 @@ impl LibraryPage {
             router,
             visualizer,
             settings_scroll: gpui::ScrollHandle::new(),
-            list: UniformListScrollHandle::new(),
-            last_route: None,
+            songs_list: UniformListScrollHandle::new(),
+            search_list: UniformListScrollHandle::new(),
             settings_section: 0,
             columns_drag: Rc::default(),
+            all_tracks: None,
+            search_cache: None,
             sorted: None,
             revealed: 0,
         }
+    }
+
+    fn all_track_indices(&mut self, revision: u64, count: usize) -> Arc<[usize]> {
+        if let Some((cached_rev, ref cached)) = self.all_tracks
+            && cached_rev == revision
+            && cached.len() == count
+        {
+            return Arc::clone(cached);
+        }
+        let indices: Arc<[usize]> = (0..count).collect::<Vec<_>>().into();
+        self.all_tracks = Some((revision, Arc::clone(&indices)));
+        indices
     }
 
     fn tracks(
         &mut self,
         indices: Arc<[usize]>,
         title: &str,
+        is_search: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
@@ -326,7 +345,9 @@ impl LibraryPage {
         let sort = state.config.songs_table.sort;
         let revision = state.revision;
         let fresh = self.sorted.as_ref().is_some_and(|sorted| {
-            sorted.sort == sort && sorted.revision == revision && sorted.input == indices
+            sorted.sort == sort
+                && sorted.revision == revision
+                && Arc::ptr_eq(&sorted.input, &indices)
         });
         if !fresh {
             self.sorted = Some(SortedTracks {
@@ -340,6 +361,11 @@ impl LibraryPage {
             .sorted
             .as_ref()
             .map_or_else(|| Arc::clone(&indices), |sorted| Arc::clone(&sorted.output));
+        let list_handle = if is_search {
+            &self.search_list
+        } else {
+            &self.songs_list
+        };
         // A song picked from the search field scrolls into the middle of the list.
         if let Some(reveal) = self
             .router
@@ -353,7 +379,7 @@ impl LibraryPage {
                 .index_of(reveal.track)
                 .and_then(|index| ordered.iter().position(|&shown| shown == index));
             if let Some(position) = position {
-                self.list.scroll_to_item(position, ScrollStrategy::Center);
+                list_handle.scroll_to_item(position, ScrollStrategy::Center);
             }
         }
         let table = state.config.songs_table.clone();
@@ -373,6 +399,11 @@ impl LibraryPage {
                 )
                 .into_any_element();
         }
+        let list_id = if is_search {
+            "library-search-tracks"
+        } else {
+            "library-tracks"
+        };
         page_frame(window)
             .child(header(
                 title,
@@ -382,10 +413,10 @@ impl LibraryPage {
             ))
             .child(song_table::header(&rows, &table, &palette, &self.store))
             .child(list_scroll_area(
-                uniform_list("library-tracks", indices.len(), move |range, window, cx| {
+                uniform_list(list_id, indices.len(), move |range, window, cx| {
                     rows.render(range, window, cx)
                 })
-                .track_scroll(self.router.read(cx).scroll.bind(&self.list))
+                .track_scroll(self.router.read(cx).scroll.bind(list_handle))
                 .size_full()
                 .pb(px(PAGE_BOTTOM)),
             ))
@@ -1201,27 +1232,41 @@ impl LibraryPage {
 impl Render for LibraryPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let route = self.router.read(cx).route;
-        if self.last_route != Some(route) {
-            self.list = UniformListScrollHandle::new();
-            self.last_route = Some(route);
-        }
         match route {
             Route::Songs => {
-                let indices: Arc<[usize]> = (0..self.store.read(cx).library.tracks.len())
-                    .collect::<Vec<_>>()
-                    .into();
-                self.tracks(indices, "Songs", window, cx)
+                let (revision, count) = {
+                    let state = self.store.read(cx);
+                    (state.revision, state.library.tracks.len())
+                };
+                let indices = self.all_track_indices(revision, count);
+                self.tracks(indices, "Songs", false, window, cx)
             }
             Route::Search => {
-                let state = self.store.read(cx);
-                let query = state.search_query.trim();
+                let (revision, count, query) = {
+                    let state = self.store.read(cx);
+                    (
+                        state.revision,
+                        state.library.tracks.len(),
+                        state.search_query.trim().to_owned(),
+                    )
+                };
                 // An empty query lists every song; otherwise the search syntax applies.
                 let indices: Arc<[usize]> = if query.is_empty() {
-                    (0..state.library.tracks.len()).collect::<Vec<_>>().into()
+                    self.all_track_indices(revision, count)
+                } else if let Some((cached_rev, ref cached_q, ref cached)) = self.search_cache
+                    && cached_rev == revision
+                    && *cached_q == query
+                {
+                    Arc::clone(cached)
                 } else {
-                    overture_library::search_tracks(&state.library, query).into()
+                    let computed: Arc<[usize]> = {
+                        let state = self.store.read(cx);
+                        overture_library::search_tracks(&state.library, &query).into()
+                    };
+                    self.search_cache = Some((revision, query, Arc::clone(&computed)));
+                    computed
                 };
-                self.tracks(indices, "Search", window, cx)
+                self.tracks(indices, "Search", true, window, cx)
             }
             Route::Settings => self.settings(window, cx),
             Route::NowPlaying => {

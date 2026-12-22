@@ -52,8 +52,6 @@ pub enum Style {
 /// What a list of rows draws from, captured once per frame.
 #[derive(Clone)]
 pub struct Rows {
-    /// The library the indices point into.
-    pub library: Arc<Library>,
     /// Library indices of the rows, in order.
     pub tracks: Arc<[usize]>,
     /// The track in the transport.
@@ -90,7 +88,6 @@ impl Rows {
     ) -> Self {
         let state = store.read(cx);
         Self {
-            library: Arc::clone(&state.library),
             tracks,
             current: state.player.track,
             style,
@@ -127,8 +124,9 @@ impl Rows {
     /// Row `position` of the list.
     pub fn row(&self, position: usize, window: &mut Window, cx: &mut App) -> AnyElement {
         let palette = palette(cx);
+        let library = Arc::clone(&self.store.read(cx).library);
         let index = self.tracks[position];
-        let track = &self.library.tracks[index];
+        let track = &library.tracks[index];
         let id = track.id;
         let playing = self.current == Some(id);
         let group: SharedString = format!("{}-{position}", self.id).into();
@@ -186,7 +184,7 @@ impl Rows {
             let edge = THUMB.min(height - 6.);
             row = row.child(cover(
                 track_cover(
-                    &self.library,
+                    &library,
                     index,
                     Quality::for_physical_edge(edge * window.scale_factor()),
                     window,
@@ -197,8 +195,7 @@ impl Rows {
                 &palette,
             ));
         }
-        let album_artist = self
-            .library
+        let album_artist = library
             .album_of(index)
             .map(|album| Arc::clone(&album.artist));
         let show_artist =
@@ -274,7 +271,7 @@ impl Rows {
                             .small()
                             .icon(KitIcon::empty().path(Icon::More.path()))
                             .dropdown_menu({
-                                let menu = self.menu(index);
+                                let menu = self.menu(&library, index);
                                 move |popup, window, cx| menu(popup, window, cx)
                             }),
                     ),
@@ -289,7 +286,7 @@ impl Rows {
                 .text_color(palette.fg2)
                 .child(duration(track.duration)),
         );
-        let menu = self.menu(index);
+        let menu = self.menu(&library, index);
         row.context_menu(move |popup, window, cx| menu(popup, window, cx))
             .into_any_element()
     }
@@ -297,9 +294,10 @@ impl Rows {
     /// Builds the menu of the track at library index `index`.
     fn menu(
         &self,
+        library: &Library,
         index: usize,
     ) -> impl Fn(PopupMenu, &mut Window, &mut gpui::Context<PopupMenu>) -> PopupMenu + 'static {
-        menu_for(&self.library, index, &self.store, &self.router)
+        menu_for(library, index, &self.store, &self.router)
     }
 }
 

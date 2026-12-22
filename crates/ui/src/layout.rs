@@ -94,7 +94,7 @@ impl LayoutMetrics {
             // Two rows: the controls, and the seek bar with its times under them.
             player: base_player.min(player_cap).max(78.).round(),
             row: (46. * spacing).max(text * 3.3).round(),
-            cover: (166. * spacing).clamp(128., 300.),
+            cover: (132. * spacing).clamp(104., 172.),
         }
     }
 
@@ -258,6 +258,12 @@ mod tests {
 
         assert!(playlist_sidebar_for(720.) < playlist_sidebar_for(1366.));
         assert!(playlist_sidebar_for(1366.) <= crate::tokens::SIDE);
+
+        assert!(small.cover >= 104. && small.cover < fhd.cover);
+        assert!(fhd.cover <= 140., "1080p cover stayed compact: {}", fhd.cover);
+        assert!(fhd.cover < qhd.cover);
+        assert!(qhd.cover < uhd.cover);
+        assert!(uhd.cover <= 176., "4K cover stayed compact: {}", uhd.cover);
         assert_eq!(playlist_sidebar_for(2560.), crate::tokens::SIDE);
     }
 }

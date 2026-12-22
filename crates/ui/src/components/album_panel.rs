@@ -708,44 +708,47 @@ pub fn album_panel(
     };
 
     match spec.layout {
-        Layout::Stacked => div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .gap(px(12.0))
-            .child(
-                div()
-                    .flex()
-                    .items_start()
-                    .gap(px(sizes.cover_gap))
-                    .child(cover_box)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .h(px(spec.art))
-                            .flex()
-                            .flex_col()
-                            .justify_end()
-                            .gap(px(4.0))
-                            .pb(px(2.0))
-                            .child(title_line)
-                            .child(facts_line),
-                    )
-                    .children(close),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .child(actions)
-                    .children(pager_beside),
-            )
-            .child(list)
-            .children(pager_footer.map(|pager| div().flex().justify_center().child(pager)))
-            .into_any_element(),
+        Layout::Stacked => {
+            let stack_gap = if spec.art < 64.0 { 8.0 } else { 12.0 };
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .gap(px(stack_gap))
+                .child(
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap(px(sizes.cover_gap))
+                        .child(cover_box)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .h(px(spec.art))
+                                .flex()
+                                .flex_col()
+                                .justify_end()
+                                .gap(px(4.0))
+                                .pb(px(2.0))
+                                .child(title_line)
+                                .child(facts_line),
+                        )
+                        .children(close),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(actions)
+                        .children(pager_beside),
+                )
+                .child(list)
+                .children(pager_footer.map(|pager| div().flex().justify_center().child(pager)))
+                .into_any_element()
+        }
         Layout::Wide => {
             let info_w = spec.wide_info.unwrap_or(if spec.roomy {
                 WIDE_INFO_ROOMY

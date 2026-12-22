@@ -165,11 +165,15 @@ pub struct Grid {
 }
 
 impl Grid {
-    /// Scale the saved density with the available logical width, including dock resizes.
+    /// Use `columns` albums per row, or scale automatically with width when `columns == 0`.
     #[must_use]
-    pub(crate) fn albums(width: f32, density: u8, metrics: crate::layout::LayoutMetrics) -> Self {
-        let reference_width = (metrics.cover + 2. * CARD_BLEED + GRID_GAP_X) * 6.;
-        let requested = (width * f32::from(density) / reference_width).round();
+    pub(crate) fn albums(width: f32, columns: u8, metrics: crate::layout::LayoutMetrics) -> Self {
+        let requested = if columns == 0 {
+            let pitch = metrics.cover + 2. * CARD_BLEED + GRID_GAP_X;
+            (width / pitch).round().max(1.0)
+        } else {
+            f32::from(columns)
+        };
         let width = width + 2.0 * CARD_BLEED;
         // Truncation is intended: whole columns only.
         #[expect(
@@ -1045,21 +1049,23 @@ mod album_grid_tests {
     #[test]
     fn desktop_density_tracks_available_width() {
         for (width, height, expected) in
-            [(1920., 1080., 10), (2560., 1440., 11), (3840., 2160., 14)]
+            [(1920., 1080., 12), (2560., 1440., 14), (3840., 2160., 19)]
         {
             let metrics = crate::layout::LayoutMetrics::new(width, height, &Default::default());
             let area = width - crate::tokens::PANEL_INSET - 2. * crate::layout::padding_for(width);
-            let grid = Grid::albums(area, 6, metrics);
+            let grid = Grid::albums(area, 0, metrics);
             assert_eq!(grid.columns, expected);
             assert!((grid.card - 2. * CARD_BLEED - metrics.cover).abs() < 14.);
-            assert!(Grid::albums(area, 8, metrics).columns > grid.columns);
+            assert_eq!(Grid::albums(area, 8, metrics).columns, 8);
+            assert_eq!(Grid::albums(area, 16, metrics).columns, 16);
             assert!(
-                Grid::albums(area - crate::layout::panel_for(width), 6, metrics).columns
+                Grid::albums(area - crate::layout::panel_for(width), 0, metrics).columns
                     < grid.columns
             );
         }
         let metrics = crate::layout::LayoutMetrics::new(1280., 720., &Default::default());
-        assert_eq!(Grid::albums(200., 5, metrics).columns, 1);
-        assert!(Grid::albums(1280., 20, metrics).card >= COLUMN_CARD_MIN);
+        assert_eq!(Grid::albums(200., 0, metrics).columns, 1);
+        assert_eq!(Grid::albums(100., 5, metrics).columns, 1);
+        assert!(Grid::albums(1280., 24, metrics).card >= COLUMN_CARD_MIN);
     }
 }

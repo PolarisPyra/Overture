@@ -634,23 +634,41 @@ impl LibraryPage {
                         )
                     });
                 });
-            const FEWEST_COLUMNS: u8 = 5;
-            const MOST_COLUMNS: u8 = 20;
-            let chosen_columns = config.album_columns.clamp(FEWEST_COLUMNS, MOST_COLUMNS);
-            let column_labels: Vec<SharedString> = (FEWEST_COLUMNS..=MOST_COLUMNS)
-                .rev()
-                .map(|columns| {
-                    match columns {
-                        MOST_COLUMNS => "S",
-                        FEWEST_COLUMNS => "L",
-                        _ => "",
+            const FEWEST_COLUMNS: u8 = 4;
+            const MOST_COLUMNS: u8 = 24;
+            let metrics = crate::layout::LayoutMetrics::current(window, &config);
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "album grid columns always fit in a u8"
+            )]
+            let auto_columns = (super::page::Grid::albums(width, 0, metrics).columns as u8)
+                .clamp(FEWEST_COLUMNS, MOST_COLUMNS);
+            let chosen_columns = if config.album_columns == 0 {
+                0
+            } else {
+                config.album_columns.clamp(FEWEST_COLUMNS, MOST_COLUMNS)
+            };
+            let effective_columns = if chosen_columns == 0 {
+                auto_columns
+            } else {
+                chosen_columns
+            };
+            let column_labels: Vec<SharedString> = std::iter::once(SharedString::from("Auto"))
+                .chain((FEWEST_COLUMNS..=MOST_COLUMNS).map(|columns| {
+                    if columns % 4 == 0 && columns >= 8 {
+                        columns.to_string().into()
+                    } else {
+                        SharedString::from("")
                     }
-                    .into()
-                })
+                }))
                 .collect();
-            let chosen_stop = usize::from(MOST_COLUMNS - chosen_columns);
+            let chosen_stop = if chosen_columns == 0 {
+                0
+            } else {
+                usize::from(chosen_columns - FEWEST_COLUMNS) + 1
+            };
             let columns_store = store.clone();
-            let columns_control = tick_slider(
+            let slider = tick_slider(
                 "album-columns",
                 &column_labels,
                 chosen_stop,
@@ -658,13 +676,131 @@ impl LibraryPage {
                 &palette,
                 move |stop, _, cx| {
                     columns_store.update(cx, |store, cx| {
-                        // The stop index is below 16, so it fits in a u8.
-                        #[expect(clippy::cast_possible_truncation, reason = "stop < 16")]
-                        let columns = MOST_COLUMNS - stop as u8;
+                        // The stop index is at most 21, so it fits in a u8.
+                        #[expect(clippy::cast_possible_truncation, reason = "stop <= 21")]
+                        let columns = if stop == 0 {
+                            0
+                        } else {
+                            FEWEST_COLUMNS + (stop - 1) as u8
+                        };
                         store.set_album_columns(columns, cx);
                     });
                 },
             );
+            let auto_store = store.clone();
+            let dec_store = store.clone();
+            let inc_store = store.clone();
+            let is_auto = chosen_columns == 0;
+            let can_dec = is_auto || chosen_columns > FEWEST_COLUMNS;
+            let can_inc = is_auto || chosen_columns < MOST_COLUMNS;
+            let readout = if is_auto {
+                format!("Auto ({auto_columns})")
+            } else {
+                format!("{chosen_columns} per row")
+            };
+            let step_button = |id: &'static str, label: &'static str, enabled: bool| {
+                div()
+                    .id(id)
+                    .size(px(26.0))
+                    .rounded(px(6.0))
+                    .bg(palette.bg3)
+                    .border_1()
+                    .border_color(palette.line)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(crate::layout::font(14.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(palette.fg)
+                    .when(enabled, |btn| {
+                        btn.cursor_pointer().hover(|style| style.bg(palette.bg4))
+                    })
+                    .when(!enabled, |btn| btn.opacity(0.4))
+                    .child(label)
+            };
+            let columns_control = div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .px(px(18.0))
+                        .child(
+                            div()
+                                .id("album-columns-auto")
+                                .h(px(26.0))
+                                .px(px(10.0))
+                                .rounded(px(6.0))
+                                .flex()
+                                .items_center()
+                                .text_size(crate::layout::font(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .bg(if is_auto { palette.accent } else { palette.bg3 })
+                                .text_color(if is_auto {
+                                    palette.on_accent
+                                } else {
+                                    palette.fg2
+                                })
+                                .cursor_pointer()
+                                .when(!is_auto, |btn| btn.hover(|style| style.bg(palette.bg4)))
+                                .on_click(move |_, _, cx| {
+                                    auto_store.update(cx, |store, cx| {
+                                        store.set_album_columns(0, cx)
+                                    });
+                                })
+                                .child("Auto"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    step_button("album-columns-dec", "-", can_dec).when(
+                                        can_dec,
+                                        |btn| {
+                                            btn.on_click(move |_, _, cx| {
+                                                let next = effective_columns
+                                                    .saturating_sub(1)
+                                                    .max(FEWEST_COLUMNS);
+                                                dec_store.update(cx, |store, cx| {
+                                                    store.set_album_columns(next, cx)
+                                                });
+                                            })
+                                        },
+                                    ),
+                                )
+                                .child(
+                                    div()
+                                        .min_w(px(74.0))
+                                        .text_center()
+                                        .text_size(crate::layout::font(12.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(palette.fg)
+                                        .child(readout),
+                                )
+                                .child(
+                                    step_button("album-columns-inc", "+", can_inc).when(
+                                        can_inc,
+                                        |btn| {
+                                            btn.on_click(move |_, _, cx| {
+                                                let next = effective_columns
+                                                    .saturating_add(1)
+                                                    .min(MOST_COLUMNS);
+                                                inc_store.update(cx, |store, cx| {
+                                                    store.set_album_columns(next, cx)
+                                                });
+                                            })
+                                        },
+                                    ),
+                                ),
+                        ),
+                )
+                .child(slider);
             let setting_row =
                 |label: &'static str, hint: Option<SharedString>, control: gpui::AnyElement| {
                     div()
@@ -717,8 +853,8 @@ impl LibraryPage {
                 .child(setting_row("Interface density", None, density))
                 .child(setting_row("Text size", None, text))
                 .child(setting_row(
-                    "Album artwork size",
-                    Some("Drag right for larger covers in Albums.".into()),
+                    "Albums per row",
+                    Some("Auto fits your window, or pick an exact count for album grids.".into()),
                     columns_control.into_any_element(),
                 ))
                 .child(setting_row(

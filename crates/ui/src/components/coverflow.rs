@@ -69,30 +69,22 @@ const PRELOAD_AHEAD: usize = 12;
 const OVERLAP: f32 = 18.0;
 /// Margin kept between the tracklist and the stage edge.
 const EDGE: f32 = 8.0;
-/// Padding inside the drawer's main card.
-const DRAWER_PAD: f32 = 16.0;
 /// Clear space between the big cover's edge and the drawer's own cover.
-const DRAWER_ART_GAP: f32 = 18.0;
-/// Edge of the cover inside the drawer.
-const DRAWER_ART: f32 = 84.0;
+const DRAWER_ART_GAP: f32 = 16.0;
+/// Maximum edge of the cover inside the drawer.
+const DRAWER_ART: f32 = 72.0;
 /// Track rows the drawer aims for: two columns of six fit twelve tracks.
 const DRAWER_ROWS: usize = 6;
 /// Shortest a drawer row gets before it shows fewer rows.
 const DRAWER_ROW_MIN: f32 = 22.0;
 /// Narrowest the drawer gets while it still has room for two columns.
-const DRAWER_MIN: f32 = 420.0;
+const DRAWER_MIN: f32 = 400.0;
 /// Scale of the first neighbor.
 const NEAR: f32 = 0.62;
 /// Scale of the covers past the first neighbor.
 const FAR: f32 = 0.56;
 /// Opacity of the shade over the farthest covers.
 const SHADE: f32 = 0.42;
-/// Space above the covers.
-const TOP: f32 = 18.0;
-/// Space below the covers, for the caption.
-const BOTTOM: f32 = 86.0;
-/// Gap between the middle cover and the caption.
-const CAPTION_GAP: f32 = 18.0;
 /// Device pixels per second below which the covers land on their album.
 const SETTLE_SPEED: f32 = 24.0;
 /// Longest frame a spring step accounts for, so a stall never jumps.
@@ -109,10 +101,6 @@ const RUBBER_BAND: f32 = 1.0 / 3.0;
 const WHEEL_LEAN: f32 = 0.35;
 /// Corner radius of a full-size cover.
 const RADIUS: f32 = 14.0;
-/// Edge of the play button on the middle cover.
-const PLAY: f32 = 48.0;
-/// Inset of that play button from the cover's corner.
-const PLAY_INSET: f32 = 14.0;
 
 /// A critically damped spring, solved exactly for any frame time.
 #[derive(Debug, Clone, Copy)]
@@ -184,6 +172,9 @@ fn smooth(u: f32) -> f32 {
 struct Geometry {
     width: f32,
     size: f32,
+    top: f32,
+    caption_gap: f32,
+    bottom: f32,
     first: f32,
     spacing: f32,
     side: usize,
@@ -193,11 +184,15 @@ struct Geometry {
 
 impl Geometry {
     fn new(width: f32, height: f32) -> Self {
-        let size = (width * 0.5)
-            .min(150.0)
-            .max(480.0_f32.min(width * 0.26).min(height * 0.26))
+        let size = (164.0 + (height - 520.0).max(0.0) * 0.125)
+            .clamp(156.0, 344.0)
+            .min((width * 0.36).max(128.0))
+            .min((height * 0.34).max(128.0))
             .round();
-        let gutter = (size * 0.07).max(14.0);
+        let top = (size * 0.05).clamp(8.0, 14.0).round();
+        let caption_gap = (size * 0.045).clamp(8.0, 12.0).round();
+        let bottom = caption_gap + (size * 0.16).clamp(44.0, 52.0).round();
+        let gutter = (size * 0.07).max(12.0);
         // Whole pixels, so covers at rest still land on the pixel grid.
         let first = (size * (0.5 + NEAR / 2.0) + gutter).round();
         let spacing = (size * FAR + gutter).round();
@@ -208,14 +203,17 @@ impl Geometry {
             reason = "a small positive count"
         )]
         let side = (((width / 2.0 - first) / spacing).ceil().max(0.0) as usize + 2).min(30);
-        let drawer = 480.0_f32
-            .min((size * 1.6).max(DRAWER_MIN))
+        let drawer = 460.0_f32
+            .min((size * 1.65).max(DRAWER_MIN))
             .min(width - 2.0 * EDGE);
         let shift =
             ((drawer - OVERLAP) / 2.0).max(size / 2.0 - OVERLAP + drawer + EDGE - width / 2.0);
         Self {
             width,
             size,
+            top,
+            caption_gap,
+            bottom,
             first,
             spacing,
             side,
@@ -244,7 +242,7 @@ impl Geometry {
     }
 
     fn height(&self) -> f32 {
-        TOP + (self.size + BOTTOM).max(self.size + EDGE)
+        self.top + (self.size + self.bottom).max(self.size + EDGE)
     }
 }
 
@@ -660,7 +658,8 @@ impl Coverflow {
         // Pinned to its cover's right edge, so the drawer leaves with it.
         let dx = x + (scale - 1.0) * (geometry.size / 2.0 - OVERLAP);
         let left = geometry.width / 2.0 + geometry.size / 2.0 - OVERLAP + dx;
-        let drawer_art = (geometry.size * 0.38).clamp(56.0, DRAWER_ART).round();
+        let drawer_pad = (geometry.size * 0.05).clamp(10.0, 14.0).round();
+        let drawer_art = (geometry.size * 0.25).clamp(44.0, DRAWER_ART).round();
         let cover = cover_with(
             album_cover(
                 library,
@@ -697,7 +696,7 @@ impl Coverflow {
                 cx.notify();
             });
         });
-        let (rows, row) = drawer_rows(geometry.size, drawer_art);
+        let (rows, row) = drawer_rows(geometry.size, drawer_art, drawer_pad);
         let spec = PanelSpec {
             layout: Layout::Stacked,
             art: drawer_art,
@@ -724,9 +723,9 @@ impl Coverflow {
             .overflow_hidden()
             // The drawer tucks under the big cover, so its own cover starts clear of it.
             .pl(px(OVERLAP + DRAWER_ART_GAP))
-            .pr(px(DRAWER_PAD - 6.0))
-            .pt(px(DRAWER_PAD))
-            .pb(px(DRAWER_PAD))
+            .pr(px((drawer_pad - 4.0).max(8.0)))
+            .pt(px(drawer_pad))
+            .pb(px(drawer_pad))
             .child(album_panel(
                 library,
                 index,
@@ -742,7 +741,7 @@ impl Coverflow {
         div()
             .absolute()
             .left(px(left))
-            .top(px(TOP))
+            .top(px(geometry.top))
             .w(px(geometry.drawer))
             .h(px(geometry.size))
             .overflow_hidden()
@@ -764,10 +763,11 @@ impl Coverflow {
 
 /// Track rows and their height for a drawer whose main card is `size` tall,
 /// the same as the big cover beside it.
-fn drawer_rows(size: f32, art: f32) -> (usize, f32) {
+fn drawer_rows(size: f32, art: f32, pad: f32) -> (usize, f32) {
+    let gap = if art < 64.0 { 8.0 } else { 12.0 };
     // The card's 1 px border on both edges counts too.
-    let fixed = DRAWER_PAD + art + 12.0 + ACTION_EDGE + 12.0 + DRAWER_PAD + 2.0;
-    let room = (size - fixed).max(ROW) + ROW_GAP;
+    let fixed = pad + art + gap + ACTION_EDGE + gap + pad + 2.0;
+    let room = (size - fixed).max(DRAWER_ROW_MIN) + ROW_GAP;
     let row = (room / DRAWER_ROWS as f32 - ROW_GAP).clamp(DRAWER_ROW_MIN, ROW);
     // Whole rows only; at least one.
     #[expect(
@@ -809,10 +809,12 @@ impl Render for Coverflow {
         if count == 0 {
             return div().into_any_element();
         }
-        let quality = Quality::for_physical_edge(geometry.size * window.scale_factor());
+        // Give 1x displays modest supersampling so box-filtered covers keep sharp jacket detail.
+        let decode_scale = window.scale_factor().max(1.4);
+        let quality = Quality::for_physical_edge(geometry.size * decode_scale);
         // Covers off center are drawn at most NEAR of the center's size, so they
         // decode at that size: about 40% of the pixels of a center cover each.
-        let side_quality = Quality::for_physical_edge(geometry.size * NEAR * window.scale_factor());
+        let side_quality = Quality::for_physical_edge(geometry.size * NEAR * decode_scale);
         self.preload_around(geometry.side, quality, side_quality, &library, revision, cx);
 
         let center = geometry.width / 2.0;
@@ -872,11 +874,14 @@ impl Render for Coverflow {
             let menu_library = Arc::clone(&library);
             let play_tracks: Arc<[usize]> = library.albums[index].tracks.clone().into();
             let play_store = self.store.clone();
+            let play_edge = (geometry.size * 0.15).clamp(28.0, 40.0).round();
+            let play_icon = (play_edge * 0.44).round();
+            let play_inset = (geometry.size * 0.045).clamp(7.0, 12.0).round();
             let cover_element = div()
                 .id(("cover", index))
                 .absolute()
                 .left(px(center + x - edge / 2.0))
-                .top(px(TOP + geometry.size - edge))
+                .top(px(geometry.top + geometry.size - edge))
                 .size(px(edge))
                 .rounded(px(radius))
                 // Fade peripheral albums as they leave the stage.
@@ -889,9 +894,9 @@ impl Render for Coverflow {
                         div()
                             .id("cover-play")
                             .absolute()
-                            .right(px(PLAY_INSET))
-                            .bottom(px(PLAY_INSET))
-                            .size(px(PLAY))
+                            .right(px(play_inset))
+                            .bottom(px(play_inset))
+                            .size(px(play_edge))
                             .rounded_full()
                             .flex()
                             .items_center()
@@ -903,7 +908,7 @@ impl Render for Coverflow {
                                 cx.stop_propagation();
                                 play_store.update(cx, |store, cx| store.play(&play_tracks, 0, cx));
                             })
-                            .child(icon(Icon::Play, 20.0, gpui::white())),
+                            .child(icon(Icon::Play, play_icon, gpui::white())),
                     )
                 })
                 .when(shade > 0.0, |element| {
@@ -928,7 +933,7 @@ impl Render for Coverflow {
                     .absolute()
                     .left(px(center - geometry.size * 0.75 - opened))
                     .w(px(geometry.size * 1.5))
-                    .top(px(TOP + geometry.size + CAPTION_GAP))
+                    .top(px(geometry.top + geometry.size + geometry.caption_gap))
                     .flex()
                     .flex_col()
                     .items_center()
@@ -938,7 +943,7 @@ impl Render for Coverflow {
                             .truncate()
                             .text_size(crate::layout::font(18.0))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .line_height(px(18.0 * 1.2))
+                            .line_height(crate::layout::font(22.0))
                             .child(SharedString::from(Arc::clone(&album.title))),
                     )
                     .child(
@@ -975,6 +980,37 @@ mod tests {
                 }
             }
             assert!(spring.settle());
+        }
+    }
+
+    #[test]
+    fn geometry_scales_proportionally_across_displays() {
+        let small = Geometry::new(680., 520.);
+        let hd = Geometry::new(1232., 720.);
+        let fhd = Geometry::new(1876., 1080.);
+        let qhd = Geometry::new(2504., 1440.);
+        let uhd = Geometry::new(3768., 2160.);
+
+        assert!(small.size >= 150. && small.size < hd.size);
+        assert!(hd.size < fhd.size);
+        assert!(fhd.size <= 240., "1080p coverflow stayed balanced: {}", fhd.size);
+        assert!(fhd.size < qhd.size);
+        assert!(qhd.size < uhd.size);
+        assert!(uhd.size <= 350., "4K coverflow stayed balanced: {}", uhd.size);
+        assert!(uhd.height() <= 435., "4K coverflow stage stayed compact: {}", uhd.height());
+        for g in [small, hd, fhd, qhd, uhd] {
+            let pad = (g.size * 0.05).clamp(10.0, 14.0).round();
+            let art = (g.size * 0.25).clamp(44.0, DRAWER_ART).round();
+            let (rows, row) = drawer_rows(g.size, art, pad);
+            let gap = if art < 64.0 { 8.0 } else { 12.0 };
+            let used = pad * 2.0
+                + art
+                + gap * 2.0
+                + ACTION_EDGE
+                + rows as f32 * row
+                + (rows.saturating_sub(1)) as f32 * ROW_GAP
+                + 2.0;
+            assert!(used <= g.size + 1.0, "drawer overflowed at size={}: used={used}", g.size);
         }
     }
 }

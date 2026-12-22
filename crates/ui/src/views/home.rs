@@ -25,18 +25,15 @@ use crate::{
     tokens::PAGE_BOTTOM,
 };
 
-/// Width of cards in the home shelves.
-const SHELF_CARD: f32 = 168.0;
-
 fn shelf_width(window: &Window, config: &overture_system::Config) -> f32 {
-    (SHELF_CARD * crate::layout::LayoutMetrics::current(window, config).cover / 166.).round()
+    (crate::layout::LayoutMetrics::current(window, config).cover + 2.0 * SHELF_INSET).round()
 }
 /// Cover inset inside a home shelf card.
 const SHELF_INSET: f32 = 8.0;
 /// How many popular tracks the home shelf shows.
-const POPULAR_COUNT: usize = 16;
+const POPULAR_COUNT: usize = 32;
 /// How many recently added albums the home shelf shows.
-const RECENT_COUNT: usize = 18;
+const RECENT_COUNT: usize = 36;
 /// Space between items in a home row.
 const ROW_GAP: f32 = 12.0;
 /// How long a chevron click takes to slide its row.
@@ -333,6 +330,10 @@ impl HomePage {
     ) -> Vec<gpui::AnyElement> {
         let palette = palette(cx);
         let card = shelf_width(window, &self.store.read(cx).config);
+        let art = card - 2.0 * SHELF_INSET;
+        let fab_size = (art * 0.25).clamp(26.0, 38.0).round();
+        let fab_icon = (fab_size * 0.45).round();
+        let fab_inset = (art * 0.06).clamp(5.0, 8.0).round();
         self.shelves
             .recent
             .iter()
@@ -374,15 +375,15 @@ impl HomePage {
                     .child(
                         div()
                             .relative()
-                            .size(px(card - 2.0 * SHELF_INSET))
-                            .child(cover(image, card - 2.0 * SHELF_INSET, 10.0, &palette))
+                            .size(px(art))
+                            .child(cover(image, art, 10.0, &palette))
                             .child(
                                 div()
                                     .id("play-recent-album")
                                     .absolute()
-                                    .right(px(8.0))
-                                    .bottom(px(8.0))
-                                    .size(px(38.0))
+                                    .right(px(fab_inset))
+                                    .bottom(px(fab_inset))
+                                    .size(px(fab_size))
                                     .rounded_full()
                                     .bg(crate::theme::play_fill(cx))
                                     .flex()
@@ -394,7 +395,7 @@ impl HomePage {
                                         cx.stop_propagation();
                                         store.update(cx, |store, cx| store.play(&tracks, 0, cx));
                                     })
-                                    .child(icon(Icon::Play, 18.0, crate::theme::color(0xffffff))),
+                                    .child(icon(Icon::Play, fab_icon, crate::theme::color(0xffffff))),
                             ),
                     )
                     .child(
@@ -426,6 +427,10 @@ impl HomePage {
     ) -> Vec<gpui::AnyElement> {
         let palette = palette(cx);
         let card = shelf_width(window, &self.store.read(cx).config);
+        let art = card - 2.0 * SHELF_INSET;
+        let fab_size = (art * 0.25).clamp(26.0, 38.0).round();
+        let fab_icon = (fab_size * 0.45).round();
+        let fab_inset = (art * 0.06).clamp(5.0, 8.0).round();
         self.shelves
             .popular
             .iter()
@@ -465,15 +470,15 @@ impl HomePage {
                     .child(
                         div()
                             .relative()
-                            .size(px(card - 2.0 * SHELF_INSET))
-                            .child(cover(image, card - 2.0 * SHELF_INSET, 10.0, &palette))
+                            .size(px(art))
+                            .child(cover(image, art, 10.0, &palette))
                             .child(
                                 div()
                                     .id("play-popular-song")
                                     .absolute()
-                                    .right(px(8.0))
-                                    .bottom(px(8.0))
-                                    .size(px(38.0))
+                                    .right(px(fab_inset))
+                                    .bottom(px(fab_inset))
+                                    .size(px(fab_size))
                                     .rounded_full()
                                     .bg(crate::theme::play_fill(cx))
                                     .flex()
@@ -485,7 +490,7 @@ impl HomePage {
                                         cx.stop_propagation();
                                         store.update(cx, |store, cx| store.play(&tracks, 0, cx));
                                     })
-                                    .child(icon(Icon::Play, 18.0, crate::theme::color(0xffffff))),
+                                    .child(icon(Icon::Play, fab_icon, crate::theme::color(0xffffff))),
                             ),
                     )
                     .child(
@@ -658,8 +663,8 @@ impl Render for HomePage {
         let [categories_pager, popular_pager, recent_pager] = pagers;
         let section = |title: &'static str, pager, row: gpui::AnyElement| {
             div()
-                .mt(px(26.0))
-                .child(heading(title, pager).mb(px(12.0)))
+                .mt(px(22.0))
+                .child(heading(title, pager).mb(px(10.0)))
                 .child(row)
         };
         let body = div()
@@ -669,7 +674,7 @@ impl Render for HomePage {
                 }
             }))
             .pb(px(PAGE_BOTTOM))
-            .pt(px(16.0))
+            .pt(px(10.0))
             .child(self.coverflow.clone())
             .child(
                 div()
@@ -679,7 +684,7 @@ impl Render for HomePage {
                     ))
                     .child(
                         heading("Categories", categories_pager)
-                            .mt(px(18.0))
+                            .mt(px(12.0))
                             .mb(px(10.0)),
                     )
                     .child(categories)
@@ -701,7 +706,7 @@ impl Render for HomePage {
 mod tests {
     use super::*;
 
-    const PITCH: f32 = SHELF_CARD + ROW_GAP;
+    const PITCH: f32 = 148.0 + ROW_GAP;
 
     #[test]
     fn shelf_pages_by_whole_cards_and_stops_at_the_ends() {

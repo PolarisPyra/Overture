@@ -379,10 +379,11 @@ impl ComposersView {
                 )
             }
             ComposerTab::Albums => {
+                let config = &self.store.read(cx).config;
                 let grid = Grid::albums(
                     content_width(window, self.router.read(cx)),
-                    6,
-                    crate::layout::LayoutMetrics::current(window, &self.store.read(cx).config),
+                    config.album_columns,
+                    crate::layout::LayoutMetrics::current(window, config),
                 );
                 let cards = album_grid_cards(
                     "composer-album",

@@ -236,7 +236,7 @@ pub fn card(card: Card, palette: &Palette) -> Stateful<Div> {
     let group: SharedString = format!("card-{id:?}").into();
     let fab = on_play.map(|on_play| {
         let accent_hover = palette.accent.alpha(0.85);
-        let fab_size = (edge * 0.34).clamp(28.0, ACTION).round();
+        let fab_size = (edge * 0.25).clamp(26.0, 38.0).round();
         let fab_icon = (fab_size * (ICON / ACTION)).round();
         let fab_inset = (edge * 0.06).clamp(5.0, FAB_INSET).round();
         div()

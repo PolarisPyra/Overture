@@ -52,7 +52,7 @@ pub enum DockSide {
 ///
 /// Raised when stored values change meaning, so [`Config::from_json`] can carry
 /// older files over.
-pub const SETTINGS_REVISION: u32 = 1;
+pub const SETTINGS_REVISION: u32 = 2;
 
 /// Everything Overture remembers between runs.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -90,7 +90,7 @@ pub struct Config {
     pub bar_art: u8,
     /// Album cover edge in grids, in pixels.
     pub grid_size: f32,
-    /// Relative album grid density, from 5 (large) to 20 (small).
+    /// Albums per row in album grids; zero chooses automatically from window width.
     pub album_columns: u8,
     /// Width of the album dock along the left or right edge, in pixels.
     pub album_dock_width: f32,
@@ -153,7 +153,7 @@ impl Default for Config {
             density: 1,
             bar_art: 0,
             grid_size: 180.0,
-            album_columns: 6,
+            album_columns: 0,
             album_dock_width: 460.0,
             album_dock_side: DockSide::Bottom,
             songs_table: SongTable::default(),
@@ -262,6 +262,11 @@ impl Config {
             self.library.album_grouping = AlbumGrouping::Split;
             self.library.ignore_articles = false;
         }
+        if revision < 2 {
+            // Earlier revisions stored a relative density (5..=20, default 6) rather
+            // than an explicit column count; switch to Auto so grids stay balanced.
+            self.album_columns = 0;
+        }
         self.settings_revision = SETTINGS_REVISION;
         self
     }
@@ -280,7 +285,9 @@ impl Config {
         }
         config.density = config.density.min(2);
         config.bar_art = config.bar_art.min(1);
-        config.album_columns = config.album_columns.clamp(5, 20);
+        if config.album_columns != 0 {
+            config.album_columns = config.album_columns.clamp(4, 24);
+        }
         config.volume = crate::settings::clamp(config.volume, 0.0, 1.0, 0.8);
         config.playback = config.playback.normalized();
         config.dsp = config.dsp.normalized();
@@ -392,8 +399,23 @@ mod tests {
         let config = Config::from_json(old).unwrap();
         assert_eq!(config.music_folder, Some(PathBuf::from("/music")));
         assert_eq!(config.theme, crate::Theme::Black);
-        assert_eq!(config.album_columns, 20);
+        assert_eq!(config.album_columns, 0);
         assert_eq!(config.playback, PlaybackSettings::default().normalized());
+    }
+
+    #[test]
+    fn explicit_album_columns_round_trip_and_clamp() {
+        let rev2_high = br#"{ "settings_revision": 2, "album_columns": 40 }"#;
+        assert_eq!(Config::from_json(rev2_high).unwrap().album_columns, 24);
+
+        let rev2_low = br#"{ "settings_revision": 2, "album_columns": 2 }"#;
+        assert_eq!(Config::from_json(rev2_low).unwrap().album_columns, 4);
+
+        let rev2_exact = br#"{ "settings_revision": 2, "album_columns": 10 }"#;
+        assert_eq!(Config::from_json(rev2_exact).unwrap().album_columns, 10);
+
+        let rev2_auto = br#"{ "settings_revision": 2, "album_columns": 0 }"#;
+        assert_eq!(Config::from_json(rev2_auto).unwrap().album_columns, 0);
     }
 
     #[test]

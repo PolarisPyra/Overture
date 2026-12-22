@@ -158,22 +158,22 @@ struct WideDock {
 impl WideDock {
     fn for_area((width, height): (f32, f32)) -> Self {
         let (rows, row, pad, handle) = if height >= 1400.0 {
-            (DOCK_ROWS, 26.0, 12.0, 18.0)
+            (DOCK_ROWS, 29.0, 14.0, 20.0)
         } else if height >= 980.0 {
-            (4, 26.0, 12.0, 17.0)
+            (5, 27.0, 13.0, 18.0)
         } else if height >= 640.0 {
-            (4, 24.0, 11.0, 16.0)
+            (5, 25.0, 12.0, 17.0)
         } else if height >= 440.0 {
-            (4, 22.0, 10.0, 15.0)
+            (4, 25.0, 11.0, 16.0)
         } else {
-            (3, 22.0, 9.0, 14.0)
+            (4, 23.0, 10.0, 15.0)
         };
         let roomy = false;
         let list_h = list_height(rows, row);
-        let art = list_h.min((width * 0.20).max(70.0)).round();
+        let art = list_h.min((width * 0.20).max(80.0)).round();
         let dock_h = handle + list_h + pad;
         let wide_gap = wide_gap_for(row, roomy);
-        let info_width = (width * 0.17).clamp(140.0, 240.0).round();
+        let info_width = (width * 0.19).clamp(160.0, 270.0).round();
         let right_pad = pad.max(32.0);
         let tracks = width - pad - right_pad - art - info_width - 2.0 - 3.0 * wide_gap;
         let max_cols = if width >= 2200.0 { 4.0 } else { 3.0 };
@@ -1477,21 +1477,21 @@ mod tests {
             let dock = WideDock::for_area((w, h));
             assert!(dock.height >= prev_height, "monotonic dock height at {w}x{h}");
             assert!(
-                dock.height <= h * 0.30,
+                dock.height <= h * 0.35,
                 "dock ({}) leaves enough grid room at {w}x{h}",
                 dock.height
             );
             assert!((1..=4).contains(&dock.columns));
-            assert!(dock.art >= 70.0);
+            assert!(dock.art >= 80.0);
             prev_height = dock.height;
         }
         assert_eq!(WideDock::for_area((720.0, 360.0)).columns, 1);
-        assert_eq!(WideDock::for_area((720.0, 360.0)).rows, 3);
-        assert_eq!(WideDock::for_area((1920.0, 900.0)).rows, 4);
-        assert!(WideDock::for_area((1920.0, 900.0)).height <= 135.0);
-        assert_eq!(WideDock::for_area((2560.0, 1240.0)).rows, 4);
-        assert!(WideDock::for_area((2560.0, 1240.0)).height <= 145.0);
+        assert_eq!(WideDock::for_area((720.0, 360.0)).rows, 4);
+        assert_eq!(WideDock::for_area((1920.0, 900.0)).rows, 5);
+        assert!(WideDock::for_area((1920.0, 900.0)).height <= 165.0);
+        assert_eq!(WideDock::for_area((2560.0, 1240.0)).rows, 5);
+        assert!(WideDock::for_area((2560.0, 1240.0)).height <= 180.0);
         assert_eq!(WideDock::for_area((3840.0, 1920.0)).rows, 5);
-        assert!(WideDock::for_area((3840.0, 1920.0)).height <= 175.0);
+        assert!(WideDock::for_area((3840.0, 1920.0)).height <= 190.0);
     }
 }

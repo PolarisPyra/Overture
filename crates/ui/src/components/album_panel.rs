@@ -578,6 +578,7 @@ pub fn album_panel(
 
     let title_line = div()
         .id(format!("{id}-title"))
+        .flex_none()
         .text_size(px(sizes.title.0))
         .font_weight(FontWeight::SEMIBOLD)
         .line_height(px(sizes.title.1))
@@ -593,6 +594,7 @@ pub fn album_panel(
         .child(title);
     let facts_line = div()
         .flex()
+        .flex_none()
         .items_center()
         .min_w(px(0.0))
         .max_w_full()
@@ -750,6 +752,29 @@ pub fn album_panel(
             } else {
                 WIDE_INFO
             });
+            let wide_pager = pager_beside.or(pager_footer);
+            let inline_pager = wide_pager.is_some() && spec.art < 126.0;
+            let (pager_row, pager_bottom) = if inline_pager {
+                (wide_pager, None)
+            } else {
+                (None, wide_pager)
+            };
+            let info_block = div()
+                .flex()
+                .flex_col()
+                .gap(px(if spec.row <= 24.5 { 3.0 } else { 4.0 }))
+                .child(title_line)
+                .child(facts_line)
+                .child(
+                    div()
+                        .mt(px(4.0))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(actions)
+                        .children(pager_row),
+                );
             div()
                 .size_full()
                 .flex()
@@ -763,13 +788,17 @@ pub fn album_panel(
                         .h(px(spec.art))
                         .flex()
                         .flex_col()
-                        .gap(px(if spec.row <= 24.5 { 3.0 } else { 4.0 }))
-                        .child(div().flex_1())
-                        .child(title_line)
-                        .child(facts_line)
-                        .child(div().mt(px(2.0)).child(actions))
-                        .child(div().flex_1())
-                        .children(pager_beside.or(pager_footer)),
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_h(px(0.0))
+                                .flex()
+                                .flex_col()
+                                .justify_center()
+                                .child(info_block),
+                        )
+                        .children(pager_bottom),
                 )
                 .child(glass::groove(light).h(px(spec.art)))
                 .child(div().flex_1().min_w(px(0.0)).child(list))

@@ -494,6 +494,12 @@ impl AppView {
                     .children(top_nav::LINKS.into_iter().map(|(label, route)| {
                         let selected = top_nav::is_link_active(self.router.read(cx).route, route);
                         let router = self.router.clone();
+                        let active_bg = palette.fg.alpha(0.14);
+                        let hover_bg = if selected {
+                            active_bg
+                        } else {
+                            palette.fg.alpha(0.07)
+                        };
                         div()
                             .id(label)
                             .on_mouse_down(MouseButton::Left, |_, window, _| {
@@ -507,18 +513,9 @@ impl AppView {
                             .px(px(if compact { 7. } else { 12. }))
                             .text_size(px(metrics.text.min(if compact { 13. } else { 15. })))
                             .font_weight(FontWeight::MEDIUM)
-                            .when(selected, |d| {
-                                d.bg(palette.bg3)
-                                    .border_1()
-                                    .border_color(palette.line)
-                                    .text_color(palette.fg)
-                            })
-                            .when(!selected, |d| {
-                                d.border_1()
-                                    .border_color(gpui::transparent_black())
-                                    .text_color(palette.fg2)
-                                    .hover(move |d| d.bg(palette.bg2).text_color(palette.fg))
-                            })
+                            .text_color(palette.fg)
+                            .when(selected, |d| d.bg(active_bg))
+                            .hover(move |d| d.bg(hover_bg))
                             .cursor_pointer()
                             .child(label)
                             .on_click(move |_, _, cx| router.update(cx, |r, cx| r.go(route, cx)))
@@ -680,6 +677,12 @@ impl AppView {
             .child({
                 let selected = self.router.read(cx).route == Route::Settings;
                 let router = self.router.clone();
+                let active_bg = palette.fg.alpha(0.14);
+                let hover_bg = if selected {
+                    active_bg
+                } else {
+                    palette.fg.alpha(0.07)
+                };
                 div()
                     .id("nav-settings")
                     // Fixed size: the search field absorbs any overflow on
@@ -692,14 +695,8 @@ impl AppView {
                     .items_center()
                     .justify_center()
                     .rounded(px(RADIUS_ROW))
-                    .border_1()
-                    .when(selected, |d| {
-                        d.bg(palette.bg3).border_color(palette.line)
-                    })
-                    .when(!selected, |d| {
-                        d.border_color(gpui::transparent_black())
-                            .hover(move |d| d.bg(palette.bg2))
-                    })
+                    .when(selected, |d| d.bg(active_bg))
+                    .hover(move |d| d.bg(hover_bg))
                     .cursor_pointer()
                     .child(crate::assets::icon(
                         crate::assets::Icon::Settings,

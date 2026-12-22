@@ -24,7 +24,7 @@ pub const ROW_HEADER: f32 = 34.0;
 /// Width of the sidebar.
 pub const SIDE: f32 = 216.0;
 /// Height of the title bar row that holds the window buttons.
-pub const CAPTION: f32 = 32.0;
+pub const CAPTION: f32 = 40.0;
 /// Initial list size estimate before the first grid layout.
 pub const GRID: f32 = 180.0;
 /// Gap between grid columns.

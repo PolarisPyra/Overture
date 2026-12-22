@@ -117,7 +117,7 @@ impl PlaylistsView {
             self.last_route = Some(route);
         }
         // The app draws the directory column to the left, outside this view.
-        let left = crate::tokens::SIDE;
+        let left = crate::layout::playlist_sidebar_width(window);
         let right = (width * 0.23).clamp(232., 340.);
         let wide = width >= 980.;
         self.table.playlist_layout = Some((p, width - left - 8. - if wide { right } else { 0. }));
@@ -178,7 +178,7 @@ impl PlaylistsView {
     ) -> AnyElement {
         let route = self.shown_route(cx);
         self.directory(route, window, cx)
-            .w(px(crate::tokens::SIDE))
+            .w(px(crate::layout::playlist_sidebar_width(window)))
             .pt(px(crate::tokens::PANEL_INSET))
             .into_any_element()
     }
@@ -364,6 +364,7 @@ impl PlaylistsView {
             .child(
                 div()
                     .w(px(560.))
+                    .max_w_full()
                     .flex()
                     .flex_col()
                     .items_center()
@@ -390,6 +391,8 @@ impl PlaylistsView {
                         div()
                             .mt(px(14.))
                             .flex()
+                            .flex_wrap()
+                            .justify_center()
                             .gap(px(10.))
                             .child(
                                 icon_pill("start-playlist", Icon::Plus, "New playlist", true, &p)
@@ -461,10 +464,22 @@ impl PlaylistsView {
                     .child(icon(Icon::Shuffle, 17., white)),
             );
         }
-        let large = self.table.playlist_layout.is_some_and(|(_, w)| w > 640.);
+        let banner_h = (crate::layout::window_height(window) * 0.18)
+            .clamp(124., 184.)
+            .round();
+        let table_w = self.table.playlist_layout.map_or(700., |(_, w)| w);
+        let title_size = if table_w > 680. && banner_h >= 160. {
+            42.
+        } else if table_w > 480. {
+            30.
+        } else {
+            24.
+        };
+        let play_size = if banner_h >= 156. { 50. } else { 44. };
+        let play_icon = if banner_h >= 156. { 22. } else { 19. };
         div()
             .relative()
-            .h(px(184.))
+            .h(px(banner_h))
             .flex_none()
             .rounded_tl(px(RADIUS_CARD))
             .bg(p.bg3)
@@ -489,7 +504,7 @@ impl PlaylistsView {
                     .size_full()
                     .flex()
                     .items_center()
-                    .p(px(20.))
+                    .p(px(if banner_h >= 156. { 20. } else { 16. }))
                     .gap(px(12.))
                     .text_color(white)
                     .child(
@@ -502,7 +517,7 @@ impl PlaylistsView {
                             .child(
                                 div()
                                     .truncate()
-                                    .text_size(px(if large { 46. } else { 32. }))
+                                    .text_size(px(title_size))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child(name),
                             )
@@ -524,7 +539,7 @@ impl PlaylistsView {
                     .children((!tracks.is_empty()).then(|| {
                         div()
                             .id("playlist-play")
-                            .size(px(50.))
+                            .size(px(play_size))
                             .rounded_full()
                             .bg(crate::theme::play_fill(cx))
                             .flex()
@@ -535,7 +550,7 @@ impl PlaylistsView {
                             .on_click(move |_, _, cx| {
                                 play.update(cx, |s, cx| s.play(&tracks, 0, cx))
                             })
-                            .child(icon(Icon::Play, 22., white))
+                            .child(icon(Icon::Play, play_icon, white))
                     })),
             )
     }

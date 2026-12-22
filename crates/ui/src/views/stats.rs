@@ -215,7 +215,8 @@ impl Render for StatsView {
                 ));
         }
 
-        let kpis = render_kpis(snap, &palette);
+        let width = crate::layout::content_width(window, self.router.read(cx));
+        let kpis = render_kpis(snap, width < 820.0, &palette);
         let chart =
             (!snap.daily.is_empty()).then(|| render_daily_chart(&snap.daily, rank_by, &palette));
         let top_songs_card = render_top_tracks_card(
@@ -265,6 +266,35 @@ impl Render for StatsView {
             long_duration(snap.total_listened),
         );
 
+        let left_col = div()
+            .min_w(px(0.0))
+            .flex()
+            .flex_col()
+            .gap(px(16.0))
+            .child(top_songs_card)
+            .child(top_genres_card);
+        let right_col = div()
+            .min_w(px(0.0))
+            .flex()
+            .flex_col()
+            .gap(px(16.0))
+            .child(top_artists_card)
+            .child(top_albums_card);
+        let rankings = if width < 860.0 {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(16.0))
+                .child(left_col)
+                .child(right_col)
+        } else {
+            div()
+                .flex()
+                .gap(px(16.0))
+                .child(left_col.flex_1())
+                .child(right_col.flex_1())
+        };
+
         page_frame(window)
             .child(header(
                 "Listening stats",
@@ -281,31 +311,7 @@ impl Render for StatsView {
                     .gap(px(18.0))
                     .child(kpis)
                     .children(chart)
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(16.0))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(16.0))
-                                    .child(top_songs_card)
-                                    .child(top_genres_card),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(16.0))
-                                    .child(top_artists_card)
-                                    .child(top_albums_card),
-                            ),
-                    )
+                    .child(rankings)
                     .children(skipped_card),
             ))
     }
@@ -392,8 +398,8 @@ fn build_snapshot(
     }
 }
 
-/// Top row of four KPI summary cards.
-fn render_kpis(snap: &StatsSnapshot, palette: &Palette) -> impl IntoElement {
+/// Top row of four KPI summary cards (2×2 grid on narrower viewports).
+fn render_kpis(snap: &StatsSnapshot, compact: bool, palette: &Palette) -> impl IntoElement {
     let avg_sub = if snap.active_days > 0 {
         format!(
             "Across {}",
@@ -402,46 +408,59 @@ fn render_kpis(snap: &StatsSnapshot, palette: &Palette) -> impl IntoElement {
     } else {
         "No active days".to_owned()
     };
-    div()
-        .flex()
-        .gap(px(14.0))
-        .child(kpi_card(
-            Icon::Clock,
-            "Time listened",
-            long_duration(snap.total_listened),
-            avg_sub,
-            palette,
-        ))
-        .child(kpi_card(
-            Icon::Play,
-            "Total plays",
-            snap.total_plays.to_string(),
-            format!(
-                "{} unique",
-                count_label(snap.unique_tracks, "song", "songs")
-            ),
-            palette,
-        ))
-        .child(kpi_card(
-            Icon::Fire,
-            "Current streak",
-            count_label(snap.streaks.current as usize, "day", "days"),
-            format!(
-                "Longest: {}",
-                count_label(snap.streaks.longest as usize, "day", "days")
-            ),
-            palette,
-        ))
-        .child(kpi_card(
-            Icon::MusicNotes,
-            "Discovered",
-            count_label(snap.discovered_tracks, "song", "songs"),
-            format!(
-                "{} new",
-                count_label(snap.discovered_artists, "artist", "artists")
-            ),
-            palette,
-        ))
+    let listened = kpi_card(
+        Icon::Clock,
+        "Time listened",
+        long_duration(snap.total_listened),
+        avg_sub,
+        palette,
+    );
+    let plays = kpi_card(
+        Icon::Play,
+        "Total plays",
+        snap.total_plays.to_string(),
+        format!(
+            "{} unique",
+            count_label(snap.unique_tracks, "song", "songs")
+        ),
+        palette,
+    );
+    let streak = kpi_card(
+        Icon::Fire,
+        "Current streak",
+        count_label(snap.streaks.current as usize, "day", "days"),
+        format!(
+            "Longest: {}",
+            count_label(snap.streaks.longest as usize, "day", "days")
+        ),
+        palette,
+    );
+    let discovered = kpi_card(
+        Icon::MusicNotes,
+        "Discovered",
+        count_label(snap.discovered_tracks, "song", "songs"),
+        format!(
+            "{} new",
+            count_label(snap.discovered_artists, "artist", "artists")
+        ),
+        palette,
+    );
+    if compact {
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            .child(div().flex().gap(px(14.0)).child(listened).child(plays))
+            .child(div().flex().gap(px(14.0)).child(streak).child(discovered))
+    } else {
+        div()
+            .flex()
+            .gap(px(14.0))
+            .child(listened)
+            .child(plays)
+            .child(streak)
+            .child(discovered)
+    }
 }
 
 /// One metric card in the KPI strip.

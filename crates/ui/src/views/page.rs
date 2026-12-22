@@ -239,13 +239,15 @@ pub fn header(
 ) -> Div {
     div()
         .flex()
+        .flex_wrap()
         .items_end()
-        .gap(px(16.0))
+        .gap_x(px(16.0))
+        .gap_y(px(10.0))
         .mb(px(HEADER_GAP))
         .child(
             div()
                 .flex_1()
-                .min_w(px(0.0))
+                .min_w(px(140.0))
                 .child(div().truncate().child(h1(title)))
                 .children(sub.map(|sub| {
                     div()
@@ -258,6 +260,7 @@ pub fn header(
         .child(
             div()
                 .flex()
+                .flex_wrap()
                 .flex_none()
                 .items_center()
                 .gap(px(8.0))
@@ -917,11 +920,14 @@ pub fn hero_mosaic(
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
+    let edge = (crate::layout::window_height(window) * 0.18)
+        .clamp(96.0, COMPACT_HERO_ART)
+        .round();
     mosaic(
         library,
         tracks,
         placeholder,
-        COMPACT_HERO_ART,
+        edge,
         RADIUS_COVER,
         palette,
         window,
@@ -973,12 +979,15 @@ pub fn collection_card(card: CollectionCard, palette: &Palette) -> Stateful<Div>
     let group: SharedString = format!("collection-{id:?}").into();
     let fab = on_play.map(|on_play| {
         let accent_hover = palette.accent.alpha(0.85);
+        let fab_size = (edge * 0.34).clamp(28.0, ACTION).round();
+        let fab_icon = (fab_size * (ICON / ACTION)).round();
+        let fab_inset = (edge * 0.06).clamp(5.0, COLLECTION_FAB_INSET).round();
         div()
             .id("play")
             .absolute()
-            .right(px(COLLECTION_FAB_INSET))
-            .bottom(px(COLLECTION_FAB_INSET))
-            .size(px(ACTION))
+            .right(px(fab_inset))
+            .bottom(px(fab_inset))
+            .size(px(fab_size))
             .rounded_full()
             .bg(palette.accent)
             .flex()
@@ -991,7 +1000,7 @@ pub fn collection_card(card: CollectionCard, palette: &Palette) -> Stateful<Div>
                 cx.stop_propagation();
                 on_play(event, window, cx);
             })
-            .child(icon(Icon::Play, ICON, palette.on_accent))
+            .child(icon(Icon::Play, fab_icon, palette.on_accent))
     });
     div()
         .id(id)

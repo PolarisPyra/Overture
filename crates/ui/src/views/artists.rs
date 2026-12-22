@@ -374,19 +374,22 @@ impl ArtistsView {
         let popular_tracks = Arc::clone(&detail.popular_tracks);
         let albums_by_year = detail.albums_by_year.clone();
 
+        let hero_art = (crate::layout::window_height(window) * 0.17)
+            .clamp(92.0, HERO_ART)
+            .round();
         let portrait = cover_with(
             first_album.and_then(|album| {
                 album_cover(
                     &library,
                     album,
-                    Quality::for_physical_edge(HERO_ART * window.scale_factor()),
+                    Quality::for_physical_edge(hero_art * window.scale_factor()),
                     window,
                     cx,
                 )
             }),
             Icon::Artist,
-            HERO_ART,
-            HERO_ART / 2.0,
+            hero_art,
+            hero_art / 2.0,
             &palette,
         );
 
@@ -401,8 +404,10 @@ impl ArtistsView {
         let rate_name = Arc::clone(&artist_name);
         let rating_row = div()
             .flex()
+            .flex_wrap()
             .items_center()
-            .gap(px(12.0))
+            .gap_x(px(12.0))
+            .gap_y(px(4.0))
             .child(summary_text)
             .child(rating::stars(
                 ("artist-rating", artist_index),

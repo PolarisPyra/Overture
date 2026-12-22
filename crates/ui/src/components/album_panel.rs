@@ -56,7 +56,7 @@ pub const WIDE_INFO: f32 = 280.0;
 /// Width of that column in the roomier panel.
 pub const WIDE_INFO_ROOMY: f32 = 340.0;
 /// Diameter of the discs in the tray an album with several discs shows.
-const DISC: f32 = 26.0;
+const DISC: f32 = 24.0;
 /// Their diameter in the roomier panel.
 const ROOMY_DISC: f32 = 30.0;
 /// Height of that tray in the roomier panel.
@@ -90,13 +90,62 @@ struct Sizes {
     action: f32,
     /// Space between the cover and the facts beside it.
     cover_gap: f32,
+    /// Horizontal gap between sections in the wide band layout.
+    wide_gap: f32,
     /// Diameter of the discs in the tray.
     disc: f32,
 }
 
+/// Horizontal gap between sections in the wide band layout for `row` and `roomy`.
+#[must_use]
+pub const fn wide_gap_for(row: f32, roomy: bool) -> f32 {
+    if !roomy && row <= 24.5 {
+        12.0
+    } else if !roomy || row <= 27.5 {
+        14.0
+    } else if row <= 31.5 {
+        16.0
+    } else {
+        20.0
+    }
+}
+
 impl Sizes {
-    const fn of(roomy: bool) -> Self {
-        if roomy {
+    const fn for_spec(row: f32, roomy: bool) -> Self {
+        if !roomy && row <= 24.5 {
+            Self {
+                text: 12.5,
+                number: 8.5,
+                title: (16.5, 20.0),
+                facts: 12.0,
+                action: 28.0,
+                cover_gap: 12.0,
+                wide_gap: 12.0,
+                disc: 22.0,
+            }
+        } else if !roomy || row <= 27.5 {
+            Self {
+                text: 13.0,
+                number: 9.0,
+                title: (18.0, 22.0),
+                facts: 12.5,
+                action: 30.0,
+                cover_gap: 14.0,
+                wide_gap: 14.0,
+                disc: DISC,
+            }
+        } else if row <= 31.5 {
+            Self {
+                text: 13.5,
+                number: 9.5,
+                title: (20.0, 25.0),
+                facts: 13.0,
+                action: 36.0,
+                cover_gap: 16.0,
+                wide_gap: 16.0,
+                disc: 28.0,
+            }
+        } else {
             Self {
                 text: 15.0,
                 number: 10.0,
@@ -104,17 +153,8 @@ impl Sizes {
                 facts: 14.5,
                 action: ROOMY_ACTION_EDGE,
                 cover_gap: 18.0,
+                wide_gap: 20.0,
                 disc: ROOMY_DISC,
-            }
-        } else {
-            Self {
-                text: 13.0,
-                number: 9.0,
-                title: (18.0, 24.0),
-                facts: 13.0,
-                action: ACTION_EDGE,
-                cover_gap: 14.0,
-                disc: DISC,
             }
         }
     }
@@ -161,6 +201,8 @@ pub struct PanelSpec {
     pub title_route: Option<Route>,
     /// Larger type and controls, for the album docks.
     pub roomy: bool,
+    /// Override width of the title and actions column in the wide layout.
+    pub wide_info: Option<f32>,
     /// When set, the list fills the height left and scrolls with a visible bar,
     /// at full row height, instead of fitting `rows` rows.
     pub scroll: Option<ScrollHandle>,
@@ -370,10 +412,11 @@ fn track_columns(
         .max(1);
     let per = page.tracks.len().div_ceil(columns).max(1);
     // Reserve only as many tabular digits as the longest number needs.
-    let mut sizes = Sizes::of(spec.roomy);
+    let mut sizes = Sizes::for_spec(spec.row, spec.roomy);
     let largest = page.tracks.iter().map(|track| track.2).max().unwrap_or(1);
     sizes.number *= (largest.max(1).ilog10() + 1) as f32;
     let height = list_height(spec.rows, spec.row);
+    let overflows = page.tracks.len() > spec.rows * columns;
     let mut row = div()
         .flex()
         .items_start()
@@ -408,6 +451,30 @@ fn track_columns(
         row = row.child(list);
     }
     if let Some(scroll) = &spec.scroll {
+        if spec.layout == Layout::Wide {
+            if overflows {
+                return div()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .h(px(height))
+                    .flex()
+                    .flex_none()
+                    .child(crate::views::page::rail(
+                        "album-panel-tracks",
+                        scroll,
+                        div().pb(px(ROW_GAP)).child(row),
+                    ))
+                    .into_any_element();
+            }
+            return div()
+                .w_full()
+                .min_w(px(0.0))
+                .h(px(height))
+                .flex_none()
+                .overflow_hidden()
+                .child(row)
+                .into_any_element();
+        }
         return crate::views::page::rail(
             "album-panel-tracks",
             scroll,
@@ -507,7 +574,7 @@ pub fn album_panel(
     let disc_total = disc_count(library, album);
     let pages = pages(library, entry);
     let page_index = spec.page.min(pages.len().saturating_sub(1));
-    let sizes = Sizes::of(spec.roomy);
+    let sizes = Sizes::for_spec(spec.row, spec.roomy);
 
     let title_line = div()
         .id(format!("{id}-title"))
@@ -535,7 +602,9 @@ pub fn album_panel(
         .child(
             div()
                 .id(format!("{id}-artist"))
-                .flex_none()
+                .min_w(px(0.0))
+                .max_w(gpui::relative(0.62))
+                .truncate()
                 .when_some(artist.map(Route::Artist), |line, route| {
                     let router = router.clone();
                     line.text_color(palette.fg)
@@ -675,34 +744,37 @@ pub fn album_panel(
             .child(list)
             .children(pager_footer.map(|pager| div().flex().justify_center().child(pager)))
             .into_any_element(),
-        Layout::Wide => div()
-            .size_full()
-            .flex()
-            .items_start()
-            .gap(px(20.0))
-            .child(cover_box)
-            .child(
-                div()
-                    .w(px(if spec.roomy {
-                        WIDE_INFO_ROOMY
-                    } else {
-                        WIDE_INFO
-                    }))
-                    .flex_none()
-                    .h(px(spec.art))
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(div().flex_1())
-                    .child(title_line)
-                    .child(facts_line)
-                    .child(div().mt(px(6.0)).child(actions))
-                    .child(div().flex_1())
-                    .children(pager_beside.or(pager_footer)),
-            )
-            .child(glass::groove(light).h(px(spec.art)))
-            .child(div().flex_1().min_w(px(0.0)).child(list))
-            .children(close)
-            .into_any_element(),
+        Layout::Wide => {
+            let info_w = spec.wide_info.unwrap_or(if spec.roomy {
+                WIDE_INFO_ROOMY
+            } else {
+                WIDE_INFO
+            });
+            div()
+                .size_full()
+                .flex()
+                .items_start()
+                .gap(px(sizes.wide_gap))
+                .child(cover_box)
+                .child(
+                    div()
+                        .w(px(info_w))
+                        .flex_none()
+                        .h(px(spec.art))
+                        .flex()
+                        .flex_col()
+                        .gap(px(if spec.row <= 24.5 { 3.0 } else { 4.0 }))
+                        .child(div().flex_1())
+                        .child(title_line)
+                        .child(facts_line)
+                        .child(div().mt(px(2.0)).child(actions))
+                        .child(div().flex_1())
+                        .children(pager_beside.or(pager_footer)),
+                )
+                .child(glass::groove(light).h(px(spec.art)))
+                .child(div().flex_1().min_w(px(0.0)).child(list))
+                .children(close)
+                .into_any_element()
+        }
     }
 }

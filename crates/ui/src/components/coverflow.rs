@@ -660,16 +660,17 @@ impl Coverflow {
         // Pinned to its cover's right edge, so the drawer leaves with it.
         let dx = x + (scale - 1.0) * (geometry.size / 2.0 - OVERLAP);
         let left = geometry.width / 2.0 + geometry.size / 2.0 - OVERLAP + dx;
+        let drawer_art = (geometry.size * 0.38).clamp(56.0, DRAWER_ART).round();
         let cover = cover_with(
             album_cover(
                 library,
                 index,
-                Quality::for_physical_edge(DRAWER_ART * window.scale_factor()),
+                Quality::for_physical_edge(drawer_art * window.scale_factor()),
                 window,
                 cx,
             ),
             Icon::Album,
-            DRAWER_ART,
+            drawer_art,
             RADIUS_COVER,
             &palette,
         );
@@ -696,17 +697,18 @@ impl Coverflow {
                 cx.notify();
             });
         });
-        let (rows, row) = drawer_rows(geometry.size);
+        let (rows, row) = drawer_rows(geometry.size, drawer_art);
         let spec = PanelSpec {
             layout: Layout::Stacked,
-            art: DRAWER_ART,
-            columns: 2,
+            art: drawer_art,
+            columns: if geometry.drawer >= 380.0 { 2 } else { 1 },
             rows,
             row,
             page: self.drawer_page,
             title_route: Some(Route::Album(AlbumId(index))),
             roomy: false,
             scroll: None,
+            wide_info: None,
         };
         // One card at one fixed height, exactly as tall as the cover beside it.
         let main = div()
@@ -762,9 +764,9 @@ impl Coverflow {
 
 /// Track rows and their height for a drawer whose main card is `size` tall,
 /// the same as the big cover beside it.
-fn drawer_rows(size: f32) -> (usize, f32) {
+fn drawer_rows(size: f32, art: f32) -> (usize, f32) {
     // The card's 1 px border on both edges counts too.
-    let fixed = DRAWER_PAD + DRAWER_ART + 12.0 + ACTION_EDGE + 12.0 + DRAWER_PAD + 2.0;
+    let fixed = DRAWER_PAD + art + 12.0 + ACTION_EDGE + 12.0 + DRAWER_PAD + 2.0;
     let room = (size - fixed).max(ROW) + ROW_GAP;
     let row = (room / DRAWER_ROWS as f32 - ROW_GAP).clamp(DRAWER_ROW_MIN, ROW);
     // Whole rows only; at least one.

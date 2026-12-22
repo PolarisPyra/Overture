@@ -236,12 +236,15 @@ pub fn card(card: Card, palette: &Palette) -> Stateful<Div> {
     let group: SharedString = format!("card-{id:?}").into();
     let fab = on_play.map(|on_play| {
         let accent_hover = palette.accent.alpha(0.85);
+        let fab_size = (edge * 0.34).clamp(28.0, ACTION).round();
+        let fab_icon = (fab_size * (ICON / ACTION)).round();
+        let fab_inset = (edge * 0.06).clamp(5.0, FAB_INSET).round();
         div()
             .id("play")
             .absolute()
-            .right(px(FAB_INSET))
-            .bottom(px(FAB_INSET))
-            .size(px(ACTION))
+            .right(px(fab_inset))
+            .bottom(px(fab_inset))
+            .size(px(fab_size))
             .rounded_full()
             .bg(palette.accent)
             .flex()
@@ -254,7 +257,7 @@ pub fn card(card: Card, palette: &Palette) -> Stateful<Div> {
                 cx.stop_propagation();
                 on_play(event, window, cx);
             })
-            .child(icon(Icon::Play, ICON, palette.on_accent))
+            .child(icon(Icon::Play, fab_icon, palette.on_accent))
     });
     // The selected card keeps the hover background, so it reads as held hover.
     let rest = selected.then_some(hover);

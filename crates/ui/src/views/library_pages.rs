@@ -52,6 +52,7 @@ const LYRIC_SIZES: [(&str, f32); 4] = [
 fn lyrics_settings(
     store: &Entity<Store>,
     lyrics: overture_system::settings::LyricsSettings,
+    compact: bool,
     palette: &crate::theme::Palette,
     cx: &mut gpui::App,
 ) -> gpui::AnyElement {
@@ -61,23 +62,29 @@ fn lyrics_settings(
         |label: &'static str, note: Option<&'static str>, control: gpui::AnyElement| {
             div()
                 .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(20.0))
+                .when(compact, |r| r.flex_col())
+                .when(!compact, |r| r.items_center().justify_between())
+                .gap(px(if compact { 8.0 } else { 20.0 }))
                 .py(px(12.0))
                 .border_t_1()
                 .border_color(palette.line)
-                .child(div().flex().flex_col().gap(px(2.0)).child(label).when_some(
-                    note,
-                    |d, note| {
-                        d.child(
-                            div()
-                                .text_size(crate::layout::font(13.0))
-                                .text_color(palette.fg2)
-                                .child(note),
-                        )
-                    },
-                ))
+                .child(
+                    div()
+                        .when(!compact, |d| d.flex_1())
+                        .min_w(px(0.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(label)
+                        .when_some(note, |d, note| {
+                            d.child(
+                                div()
+                                    .text_size(crate::layout::font(13.0))
+                                    .text_color(palette.fg2)
+                                    .child(note),
+                            )
+                        }),
+                )
                 .child(control)
         };
     let toggle =
@@ -404,6 +411,9 @@ impl LibraryPage {
             "Updates",
         ];
         let active = self.settings_section.min(SECTIONS.len() - 1);
+        let width = crate::layout::content_width(window, self.router.read(cx));
+        let compact = width < 850. || (config.text_scale > 110 && width < 1050.);
+        let stacked_nav = width < 590.;
         let store = self.store.clone();
         let section_page = cx.entity();
         let section_links = SECTIONS.iter().enumerate().map(|(index, title)| {
@@ -414,9 +424,9 @@ impl LibraryPage {
                     "settings-section".into(),
                     index as u64,
                 ))
-                .w_full()
-                .px(px(16.0))
-                .py(px(12.0))
+                .when(!stacked_nav, |d| d.w_full())
+                .px(px(if stacked_nav { 12.0 } else { 16.0 }))
+                .py(px(if stacked_nav { 8.0 } else { 12.0 }))
                 .rounded(px(8.0))
                 .text_color(if index == active {
                     palette.fg
@@ -444,8 +454,6 @@ impl LibraryPage {
                     });
                 })
         });
-        let width = crate::layout::content_width(window, self.router.read(cx));
-        let compact = width < 850. || (config.text_scale > 110 && width < 1050.);
         let section_title = SECTIONS[active];
         let kit = settings::Kit {
             store: &self.store,
@@ -908,9 +916,9 @@ impl LibraryPage {
             let config_row = |label: &'static str, control: gpui::AnyElement| {
                 div()
                     .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(20.0))
+                    .when(compact, |r| r.flex_col())
+                    .when(!compact, |r| r.items_center().justify_between())
+                    .gap(px(if compact { 8.0 } else { 20.0 }))
                     .py(px(12.0))
                     .border_t_1()
                     .border_color(palette.line)
@@ -946,6 +954,7 @@ impl LibraryPage {
                 .child(
                     div()
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .gap(px(8.0))
                         .my(px(8.0))
@@ -998,22 +1007,14 @@ impl LibraryPage {
                     "Rescan local folders every",
                     interval_control.into_any_element(),
                 ))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(20.0))
-                        .py(px(12.0))
-                        .border_t_1()
-                        .border_color(palette.line)
-                        .child("Watch local folders for changes")
-                        .child(watch_control),
-                )
+                .child(config_row(
+                    "Watch local folders for changes",
+                    watch_control.into_any_element(),
+                ))
                 .children(settings::library_rows(&kit, &config, cx))
                 .into_any_element()
         } else if section_title == "Lyrics" {
-            lyrics_settings(&self.store, config.lyrics, &palette, cx)
+            lyrics_settings(&self.store, config.lyrics, compact, &palette, cx)
         } else {
             match section_title {
                 "Styles" => settings::styles(&kit, &config),
@@ -1037,17 +1038,24 @@ impl LibraryPage {
                 div()
                     .flex()
                     .items_start()
-                    .when(width < 590., |d| d.flex_col())
-                    .gap(px(28.0))
-                    .child(
+                    .when(stacked_nav, |d| d.flex_col())
+                    .gap(px(if stacked_nav { 18.0 } else { 28.0 }))
+                    .child(if stacked_nav {
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(4.0))
+                            .children(section_links)
+                    } else {
                         div()
                             .w(px(if compact { 150. } else { 200. }))
                             .flex_none()
                             .flex()
                             .flex_col()
                             .gap(px(2.0))
-                            .children(section_links),
-                    )
+                            .children(section_links)
+                    })
                     .child(settings_pane),
             )
             .into_any_element()

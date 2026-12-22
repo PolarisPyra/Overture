@@ -19,8 +19,9 @@ use crate::{
     assets::{Icon, icon},
     components::{
         album_panel::{
-            CLOSE_EDGE, CLOSE_GLYPH, CLOSE_INSET, Layout, OnPage, PanelSpec, ROOMY_ACTION_EDGE,
-            ROOMY_PAGER, ROOMY_ROW, ROW_GAP, WIDE_INFO_ROOMY, album_panel, page_of,
+            ACTION_EDGE, CLOSE_EDGE, CLOSE_GLYPH, CLOSE_INSET, Layout, OnPage, PanelSpec,
+            ROOMY_ACTION_EDGE, ROOMY_PAGER, ROOMY_ROW, ROW_GAP, album_panel, list_height, page_of,
+            wide_gap_for,
         },
         artwork::{Card, card, card_skeleton, cover_with},
         controls::{empty, inset_key},
@@ -33,7 +34,7 @@ use crate::{
     nav::{Route, Router},
     store::Store,
     theme::palette,
-    tokens::{PAGE_BOTTOM, PAGE_TOP, PAGE_X, RADIUS_CARD, RADIUS_COVER, TEXT},
+    tokens::{PAGE_BOTTOM, PAGE_TOP, RADIUS_CARD, RADIUS_COVER, TEXT},
     views::page::{Grid, albums, grid_row, header},
 };
 
@@ -140,16 +141,70 @@ pub fn album_card(
     .into_any_element()
 }
 
+/// Responsive geometry of the wide (top/bottom) album dock for an area `(width, height)`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct WideDock {
+    rows: usize,
+    row: f32,
+    pad: f32,
+    handle: f32,
+    art: f32,
+    height: f32,
+    info_width: f32,
+    columns: usize,
+    roomy: bool,
+}
+
+impl WideDock {
+    fn for_area((width, height): (f32, f32)) -> Self {
+        let (rows, row, pad, handle) = if height >= 1400.0 {
+            (DOCK_ROWS, 26.0, 12.0, 18.0)
+        } else if height >= 980.0 {
+            (4, 26.0, 12.0, 17.0)
+        } else if height >= 640.0 {
+            (4, 24.0, 11.0, 16.0)
+        } else if height >= 440.0 {
+            (4, 22.0, 10.0, 15.0)
+        } else {
+            (3, 22.0, 9.0, 14.0)
+        };
+        let roomy = false;
+        let list_h = list_height(rows, row);
+        let art = list_h.min((width * 0.20).max(70.0)).round();
+        let dock_h = handle + list_h + pad;
+        let wide_gap = wide_gap_for(row, roomy);
+        let info_width = (width * 0.17).clamp(140.0, 240.0).round();
+        let right_pad = pad.max(32.0);
+        let tracks = width - pad - right_pad - art - info_width - 2.0 - 3.0 * wide_gap;
+        let max_cols = if width >= 2200.0 { 4.0 } else { 3.0 };
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "a small positive count"
+        )]
+        let columns = (tracks / COLUMN_MIN).floor().clamp(1.0, max_cols) as usize;
+        Self {
+            rows,
+            row,
+            pad,
+            handle,
+            art,
+            height: dock_h,
+            info_width,
+            columns,
+            roomy,
+        }
+    }
+}
+
 /// Narrowest the grid is laid out for beside a side dock.
 const GRID_MIN: f32 = 200.0;
-/// Track rows in the wide dock: two columns of six fit twelve tracks.
-const DOCK_ROWS: usize = 6;
-/// Height of the strip at the top of the dock that holds the grab handle.
-const HANDLE_ROW: f32 = 28.0;
-/// Padding inside the dock.
-const DOCK_PAD: f32 = 22.0;
-/// Height of the dock along the top or bottom edge, the same for every album.
-const DOCK_WIDE: f32 = HANDLE_ROW + DOCK_ART_WIDE + DOCK_PAD;
+/// Track rows in the tallest wide dock (4K+ screens).
+const DOCK_ROWS: usize = 5;
+/// Height of the strip at the top of the side dock that holds the grab handle.
+const HANDLE_ROW: f32 = 22.0;
+/// Padding inside the side dock.
+const DOCK_PAD: f32 = 18.0;
 /// Grid scroll over which the page title shrinks to its compact size.
 const HEADER_SHRINK: f32 = 80.0;
 /// Pixels a wheel line scrolls, as the grid list itself counts them.
@@ -164,8 +219,6 @@ const SUBTITLE_ROW: f32 = 22.0;
 const TITLE_GAP: (f32, f32) = (20.0, 12.0);
 /// Gap between a top dock's separator and the start of the page scrollbar.
 const SCROLLBAR_CLEAR: f32 = 8.0;
-/// Cover edge in the wide dock, as tall as the track rows.
-const DOCK_ART_WIDE: f32 = DOCK_ROWS as f32 * ROOMY_ROW + (DOCK_ROWS as f32 - 1.0) * ROW_GAP;
 /// Cover edge in the side dock.
 const DOCK_ART_SIDE: f32 = 150.0;
 /// Width of the dock along a side edge until the user resizes it.
@@ -375,10 +428,12 @@ impl AlbumsView {
     ///
     /// A right-hand dock also clears its resize strip, so the two never fight over a drag.
     pub(crate) fn scrollbar_insets(&self, window: &Window, cx: &App) -> (f32, f32, f32) {
-        let (_, right, _, bottom) = self.dock_insets(self.dock_area_size(window, cx));
+        let area = self.dock_area_size(window, cx);
+        let wide_h = WideDock::for_area(area).height;
+        let (_, right, _, bottom) = self.dock_insets(area);
         let top = self.top_room.value;
         // The track starts clear of a top dock's separator, easing in with the dock.
-        let top = top + SCROLLBAR_CLEAR * (top / DOCK_WIDE).min(1.0);
+        let top = top + SCROLLBAR_CLEAR * (top / wide_h.max(1.0)).min(1.0);
         let right = if right > 0.0 {
             right + RESIZE_GRIP / 2.0
         } else {
@@ -392,7 +447,7 @@ impl AlbumsView {
         let width =
             content_width(window, self.router.read(cx)) + 2.0 * crate::layout::page_padding(window);
         let metrics = crate::layout::LayoutMetrics::current(window, &self.store.read(cx).config);
-        let height = (window_height(window) - metrics.chrome()).max(DOCK_WIDE);
+        let height = (window_height(window) - metrics.chrome()).max(160.0);
         (width, height)
     }
 
@@ -414,7 +469,8 @@ impl AlbumsView {
 
     /// Width of a side dock in an area `width` wide, leaving the grid room.
     fn side_width_in(&self, width: f32) -> f32 {
-        let widest = DOCK_SIDE_MAX.min(width - GRID_MIN - 2.0 * PAGE_X);
+        let padding = crate::layout::padding_for(width);
+        let widest = DOCK_SIDE_MAX.min(width - GRID_MIN - 2.0 * padding);
         self.side_width
             .clamp(DOCK_SIDE_MIN, widest.max(DOCK_SIDE_MIN))
             .min(width)
@@ -425,10 +481,11 @@ impl AlbumsView {
         // Every attached dock but the left one also covers the gap at the
         // window's right edge, so it runs flush to the frame.
         let gap = crate::tokens::PANEL_INSET;
+        let wide_h = WideDock::for_area((width, height)).height;
         match side {
-            DockSide::Bottom => [0.0, height - DOCK_WIDE, width + gap, DOCK_WIDE],
+            DockSide::Bottom => [0.0, height - wide_h, width + gap, wide_h],
             // Reaches up over the gap under the top bar, so it meets the bar.
-            DockSide::Top => [0.0, -gap, width + gap, DOCK_WIDE + gap],
+            DockSide::Top => [0.0, -gap, width + gap, wide_h + gap],
             DockSide::Left => [0.0, 0.0, self.side_width_in(width), height],
             DockSide::Right => {
                 let side = self.side_width_in(width);
@@ -438,8 +495,10 @@ impl AlbumsView {
     }
 
     /// Size of the dock while it is carried.
-    fn float_size((width, _): (f32, f32)) -> (f32, f32) {
-        (DOCK_FLOAT.min(width - 48.0).max(320.0), DOCK_WIDE)
+    fn float_size((width, height): (f32, f32)) -> (f32, f32) {
+        let float_w = DOCK_FLOAT.min(width - 48.0).max(320.0);
+        let wide_h = WideDock::for_area((float_w, height)).height;
+        (float_w, wide_h)
     }
 
     /// The edge a dock dropped at `(x, y)` attaches to.
@@ -461,15 +520,16 @@ impl AlbumsView {
             return (0.0, 0.0, 0.0, 0.0);
         }
         let side = self.side_width_in(area.0);
+        let wide_h = WideDock::for_area(area).height;
         match self.dock_side {
             DockSide::Left => (side, 0.0, 0.0, 0.0),
             DockSide::Right => (0.0, side, 0.0, 0.0),
-            DockSide::Top => (0.0, 0.0, DOCK_WIDE, 0.0),
+            DockSide::Top => (0.0, 0.0, wide_h, 0.0),
             DockSide::Bottom => {
                 if self.dock_drag.is_some_and(|drag| drag.active) {
-                    return (0.0, 0.0, 0.0, DOCK_WIDE);
+                    return (0.0, 0.0, 0.0, wide_h);
                 }
-                let visible = (area.1 - self.dock_rect.rect()[1]).clamp(0.0, DOCK_WIDE);
+                let visible = (area.1 - self.dock_rect.rect()[1]).clamp(0.0, wide_h);
                 (0.0, 0.0, 0.0, visible)
             }
         }
@@ -1072,52 +1132,64 @@ impl AlbumsView {
         } else {
             docked
         };
-        let spec = if side {
+        let (spec, dock_pad, handle_row) = if side {
+            let side_roomy = layout_w >= 340.0 && layout_h >= 720.0;
+            let side_pad = if side_roomy { DOCK_PAD } else { 14.0 };
+            let side_handle = if side_roomy { HANDLE_ROW } else { 22.0 };
+            let side_row = if side_roomy { ROOMY_ROW } else { 28.0 };
+            let side_action = if side_roomy {
+                ROOMY_ACTION_EDGE
+            } else {
+                ACTION_EDGE
+            };
             // Handle, cover, actions, list, then the pager under the list.
             // A narrow dock shrinks the cover, so the title keeps room beside it.
-            let art = ((layout_w - 2.0 * DOCK_PAD - 20.0) * 0.5).clamp(72.0, DOCK_ART_SIDE);
+            let art = ((layout_w - 2.0 * side_pad - 20.0) * 0.5).clamp(72.0, DOCK_ART_SIDE);
             let fixed =
-                HANDLE_ROW + art + 12.0 + ROOMY_ACTION_EDGE + 12.0 + 12.0 + ROOMY_PAGER + DOCK_PAD;
+                side_handle + art + 12.0 + side_action + 12.0 + 12.0 + ROOMY_PAGER + side_pad;
             // Whole rows only.
             #[expect(
                 clippy::cast_possible_truncation,
                 clippy::cast_sign_loss,
                 reason = "a small positive count"
             )]
-            let rows = ((layout_h - fixed + ROW_GAP) / (ROOMY_ROW + ROW_GAP))
+            let rows = ((layout_h - fixed + ROW_GAP) / (side_row + ROW_GAP))
                 .floor()
-                .max(6.0) as usize;
-            PanelSpec {
-                layout: Layout::Stacked,
-                art,
-                columns: 1,
-                rows,
-                row: ROOMY_ROW,
-                page: self.dock_page,
-                title_route: None,
-                roomy: true,
-                scroll: Some(self.dock_scroll.clone()),
-            }
+                .max(4.0) as usize;
+            (
+                PanelSpec {
+                    layout: Layout::Stacked,
+                    art,
+                    columns: 1,
+                    rows,
+                    row: side_row,
+                    page: self.dock_page,
+                    title_route: None,
+                    roomy: side_roomy,
+                    wide_info: None,
+                    scroll: Some(self.dock_scroll.clone()),
+                },
+                side_pad,
+                side_handle,
+            )
         } else {
-            let tracks =
-                layout_w - 2.0 * DOCK_PAD - DOCK_ART_WIDE - WIDE_INFO_ROOMY - 2.0 - 3.0 * 20.0;
-            #[expect(
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss,
-                reason = "a small positive count"
-            )]
-            let columns = (tracks / COLUMN_MIN).floor().clamp(2.0, 3.0) as usize;
-            PanelSpec {
-                layout: Layout::Wide,
-                art: DOCK_ART_WIDE,
-                columns,
-                rows: DOCK_ROWS,
-                row: ROOMY_ROW,
-                page: self.dock_page,
-                title_route: None,
-                roomy: true,
-                scroll: None,
-            }
+            let wide = WideDock::for_area((layout_w, area.1));
+            (
+                PanelSpec {
+                    layout: Layout::Wide,
+                    art: wide.art,
+                    columns: wide.columns,
+                    rows: wide.rows,
+                    row: wide.row,
+                    page: self.dock_page,
+                    title_route: None,
+                    roomy: wide.roomy,
+                    wide_info: Some(wide.info_width),
+                    scroll: Some(self.dock_scroll.clone()),
+                },
+                wide.pad,
+                wide.handle,
+            )
         };
         let view = cx.entity();
         let cover = div()
@@ -1154,7 +1226,7 @@ impl AlbumsView {
         let handle = div()
             .id("album-dock-handle")
             .relative()
-            .h(px(HANDLE_ROW))
+            .h(px(handle_row))
             .flex_none()
             .w_full()
             .flex()
@@ -1165,8 +1237,8 @@ impl AlbumsView {
             .child(
                 div()
                     .id("album-dock-grip")
-                    .w(px(44.0))
-                    .h(px(5.0))
+                    .w(px(36.0))
+                    .h(px(4.0))
                     .rounded_full()
                     .bg(grip)
                     .hover(move |style| style.bg(grip_hover)),
@@ -1211,21 +1283,21 @@ impl AlbumsView {
                 div()
                     .flex_1()
                     .min_h(px(0.0))
-                    .px(px(DOCK_PAD))
+                    .pl(px(dock_pad))
+                    .pr(px(if side { dock_pad } else { dock_pad.max(32.0) }))
                     .when(grip_below, |body| {
-                        body.pt(px(DOCK_PAD + crate::tokens::PANEL_INSET))
+                        body.pt(px(dock_pad + crate::tokens::PANEL_INSET))
                     })
-                    .when(!grip_below, |body| body.pb(px(DOCK_PAD)))
+                    .when(!grip_below, |body| body.pb(px(dock_pad)))
                     .child(panel),
             )
             .children(handle_below)
-            // In the corner by the handle row, concentric with the rounding,
-            // so it never covers a track.
+            // In the corner clear of the track list's right padding.
             .child(
                 div()
                     .absolute()
-                    .when(grip_below, |slot| slot.bottom(px(CLOSE_INSET)))
-                    .when(!grip_below, |slot| slot.top(px(CLOSE_INSET)))
+                    .when(grip_below, |slot| slot.bottom(px(4.0)))
+                    .when(!grip_below, |slot| slot.top(px(4.0)))
                     .right(px(CLOSE_INSET))
                     .child(close),
             );
@@ -1335,8 +1407,10 @@ fn shrinking_header(
     let gap = lerp(TITLE_GAP.0, TITLE_GAP.1);
     div()
         .flex()
+        .flex_wrap()
         .items_end()
-        .gap(px(16.0))
+        .gap_x(px(16.0))
+        .gap_y(px(8.0))
         // Half the gap above the hairline, half below it.
         .mb(px(gap / 2.0))
         .pb(px(gap / 2.0))
@@ -1381,4 +1455,43 @@ fn shrinking_header(
                 .gap(px(8.0))
                 .child(actions),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wide_dock_scales_down_on_shorter_screens_and_keeps_grid_room() {
+        let cases = [
+            (720.0, 360.0),
+            (1280.0, 560.0),
+            (1366.0, 600.0),
+            (1440.0, 720.0),
+            (1920.0, 900.0),
+            (2560.0, 1240.0),
+            (3840.0, 1920.0),
+        ];
+        let mut prev_height = 0.0_f32;
+        for (w, h) in cases {
+            let dock = WideDock::for_area((w, h));
+            assert!(dock.height >= prev_height, "monotonic dock height at {w}x{h}");
+            assert!(
+                dock.height <= h * 0.30,
+                "dock ({}) leaves enough grid room at {w}x{h}",
+                dock.height
+            );
+            assert!((1..=4).contains(&dock.columns));
+            assert!(dock.art >= 70.0);
+            prev_height = dock.height;
+        }
+        assert_eq!(WideDock::for_area((720.0, 360.0)).columns, 1);
+        assert_eq!(WideDock::for_area((720.0, 360.0)).rows, 3);
+        assert_eq!(WideDock::for_area((1920.0, 900.0)).rows, 4);
+        assert!(WideDock::for_area((1920.0, 900.0)).height <= 135.0);
+        assert_eq!(WideDock::for_area((2560.0, 1240.0)).rows, 4);
+        assert!(WideDock::for_area((2560.0, 1240.0)).height <= 145.0);
+        assert_eq!(WideDock::for_area((3840.0, 1920.0)).rows, 5);
+        assert!(WideDock::for_area((3840.0, 1920.0)).height <= 175.0);
+    }
 }

@@ -78,12 +78,21 @@ impl LayoutMetrics {
             };
         let text =
             ((13. + (scale - 1.) * 8.) * f32::from(config.text_scale) / 100.).clamp(12., 21.);
+        // Keep the player bar sleek across every screen size (720p through 4K)
+        // while honoring manual scaling settings.
+        let base_player = (88. * spacing).max(text * 3.0 + 45.);
+        let player_cap = if config.ui_scale == 0 && config.density <= 1 && config.text_scale <= 100
+        {
+            (height * 0.11).clamp(78., 112.)
+        } else {
+            (height * 0.18).max(80.)
+        };
         Self {
             scale,
             text,
             nav: (46. * spacing).max(text + 27.).round(),
             // Two rows: the controls, and the seek bar with its times under them.
-            player: (148. * spacing).max(text * 5.2 + 80.).max(136.).round(),
+            player: base_player.min(player_cap).max(78.).round(),
             row: (46. * spacing).max(text * 3.3).round(),
             cover: (166. * spacing).clamp(128., 300.),
         }
@@ -148,6 +157,16 @@ pub(crate) fn lyrics_panel_width(window: &Window, custom: Option<f32>) -> f32 {
 
 pub(crate) fn panel_for(width: f32) -> f32 {
     (width * 0.10 + 108.).clamp(240., 440.)
+}
+
+/// Width of the playlists directory column in a window `width` wide.
+pub(crate) fn playlist_sidebar_for(width: f32) -> f32 {
+    (width * 0.18).clamp(168., crate::tokens::SIDE).round()
+}
+
+/// Width of the playlists directory column for `window`.
+pub(crate) fn playlist_sidebar_width(window: &Window) -> f32 {
+    playlist_sidebar_for(viewport(window).width.into())
 }
 
 pub(crate) fn page_padding(window: &Window) -> f32 {
@@ -219,5 +238,26 @@ mod tests {
         config.text_scale = 125;
         assert!(sized(&config).text > base.text);
         assert_eq!(sized(&config).cover, roomy.cover);
+    }
+
+    #[test]
+    fn player_and_playlist_sidebar_compact_on_smaller_screens() {
+        let config = Config::default();
+        let small = LayoutMetrics::new(720., 520., &config);
+        let laptop = LayoutMetrics::new(1366., 768., &config);
+        let fhd = LayoutMetrics::new(1920., 1080., &config);
+        let qhd = LayoutMetrics::new(2560., 1440., &config);
+        let uhd = LayoutMetrics::new(3840., 2160., &config);
+
+        assert!(small.player >= 76. && small.player < laptop.player);
+        assert!(laptop.player < fhd.player);
+        assert!(fhd.player <= 92., "1080p player stayed sleek: {}", fhd.player);
+        assert!(fhd.player < qhd.player);
+        assert!(qhd.player < uhd.player);
+        assert!(uhd.player <= 116., "4K player stayed sleek: {}", uhd.player);
+
+        assert!(playlist_sidebar_for(720.) < playlist_sidebar_for(1366.));
+        assert!(playlist_sidebar_for(1366.) <= crate::tokens::SIDE);
+        assert_eq!(playlist_sidebar_for(2560.), crate::tokens::SIDE);
     }
 }

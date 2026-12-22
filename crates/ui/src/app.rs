@@ -25,13 +25,29 @@ use gpui::{
 
 /// Width of the search pill, widening as its results open.
 ///
-/// The closed pill stays compact; at full `progress` it is wide enough for
-/// the results and their footer, which hang from it at the same width.
-fn search_width(window: &Window, progress: f32) -> f32 {
-    let viewport = f32::from(crate::layout::viewport(window).width);
-    let closed = (viewport * 0.14).clamp(crate::tokens::SEARCH_WIDTH, 320.);
-    let open = (viewport * 0.28).clamp(340., 640.);
+/// The closed pill stays compact; at full `progress` it widens without
+/// crowding the navigation links on narrow windows.
+fn search_width_for(viewport: f32, progress: f32) -> f32 {
+    let nav_budget = (viewport - 436.).max(140.);
+    let closed = (viewport * 0.14)
+        .clamp(130., 300.)
+        .min(nav_budget.max(110.));
+    let open = (viewport * 0.28).clamp(240., 640.).min(nav_budget);
     closed + (open - closed) * progress
+}
+
+fn search_width(window: &Window, progress: f32) -> f32 {
+    search_width_for(f32::from(crate::layout::viewport(window).width), progress)
+}
+
+/// Width of the results dropdown hanging below the pill.
+///
+/// Matches the open pill on wide windows and keeps enough room for song titles
+/// and footer actions when the pill itself is constrained by a narrow header.
+fn search_dropdown_width(window: &Window, progress: f32) -> f32 {
+    let viewport = f32::from(crate::layout::viewport(window).width);
+    let pill = search_width_for(viewport, progress) - 12. * progress;
+    pill.max(300.0_f32.min((viewport - 24.0).max(200.0)))
 }
 
 const SEARCH_LIMIT: usize = 20;
@@ -245,11 +261,15 @@ impl AppView {
         t * t * (3.0 - 2.0 * t)
     }
 
-    fn search_height(&self) -> f32 {
+    fn search_height(&self, window: &Window, cx: &Context<Self>) -> f32 {
+        let metrics = crate::layout::LayoutMetrics::current(window, &self.store.read(cx).config);
+        let viewport_h = f32::from(crate::layout::viewport(window).height);
+        let max_height = (viewport_h - metrics.chrome() - SEARCH_FOOTER - 24.0)
+            .clamp(140.0, SEARCH_MAX_HEIGHT);
         self.search_matches.as_ref().map_or(0.0, |matches| {
             // The result cap fits exactly in an f32.
             let rows = matches.tracks.len().clamp(1, SEARCH_LIMIT) as f32;
-            (rows * SEARCH_ROW_HEIGHT + 2.0 * SEARCH_PADDING).min(SEARCH_MAX_HEIGHT)
+            (rows * SEARCH_ROW_HEIGHT + 2.0 * SEARCH_PADDING).min(max_height)
         })
     }
 
@@ -458,18 +478,18 @@ impl AppView {
             .on_double_click(|_, window, _| window.zoom_window())
             .flex()
             .items_center()
-            .gap(px(HEADER_GAP))
+            .gap(px(if compact { 6.0 } else { HEADER_GAP }))
             // The page below starts a panel inset under the bar, so the same
             // inset on top keeps the gaps above and below the controls even.
             .pt(px(crate::tokens::PANEL_INSET))
-            .pl(px(HEADER_PADDING))
+            .pl(px(if compact { 8.0 } else { HEADER_PADDING }))
             .pr(px(drag_space(metrics.nav)))
             .child(
                 div()
                     .flex()
                     .flex_none()
                     .items_center()
-                    .gap(px(6.))
+                    .gap(px(if compact { 2. } else { 6. }))
                     .children(top_nav::LINKS.into_iter().map(|(label, route)| {
                         let selected = top_nav::is_link_active(self.router.read(cx).route, route);
                         let router = self.router.clone();
@@ -506,7 +526,7 @@ impl AppView {
                                 && !this.store.read(cx).search_query.trim().is_empty()
                                 && bounds.contains(&event.position)
                                 && event.position.y - bounds.origin.y
-                                    < px((this.search_height() + SEARCH_FOOTER)
+                                    < px((this.search_height(window, cx) + SEARCH_FOOTER)
                                         * this.search_progress());
                             if !in_results {
                                 this.dismiss_search(window, cx);
@@ -686,7 +706,10 @@ impl AppView {
         let indices = Arc::clone(&matches.tracks);
         let library = Arc::clone(&store.library);
         let nav = crate::layout::LayoutMetrics::current(window, &store.config).nav;
-        let height = self.search_height();
+        let height = self.search_height(window, cx);
+        let pill_w = search_width(window, progress) - 12. * progress;
+        let dropdown_w = search_dropdown_width(window, progress);
+        let extends_left = dropdown_w > pill_w + 1.0;
         let mut list = div()
             .id("search-results-list")
             .flex_1()
@@ -761,14 +784,15 @@ impl AppView {
                 // Hangs from the open pill: same right inset and width, so the
                 // side borders line up with the pill's.
                 .right(px(drag_space(nav) + SETTINGS_SLOT + 6. * progress))
-                .w(px(search_width(window, progress) - 12. * progress))
+                .w(px(dropdown_w))
                 .h(px((height + SEARCH_FOOTER) * progress))
                 .opacity(progress)
                 .overflow_hidden()
                 .rounded_b(px(16.0))
+                .when(extends_left, |drop| drop.rounded_tl(px(12.0)))
                 .bg(palette.bg)
                 .border_1()
-                .border_t_0()
+                .when(!extends_left, |drop| drop.border_t_0())
                 .border_color(palette.line)
                 .shadow(vec![gpui::BoxShadow {
                     // A soft shadow that falls only below the dropdown, so none of it
@@ -1712,5 +1736,18 @@ mod tests {
             ),
             Route::Songs
         );
+    }
+
+    #[test]
+    fn search_width_stays_within_header_budget_on_narrow_windows() {
+        for viewport in [720., 800., 1024., 1280., 1366., 1920., 2560., 3840.] {
+            let closed = search_width_for(viewport, 0.0);
+            let open = search_width_for(viewport, 1.0);
+            assert!(closed >= 110. && closed <= open);
+            assert!(
+                open <= (viewport - 436.).max(140.),
+                "open search ({open}) crowded nav at {viewport}"
+            );
+        }
     }
 }

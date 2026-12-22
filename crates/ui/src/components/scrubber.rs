@@ -33,13 +33,13 @@ use crate::{
 };
 
 /// Height of the rail's hit area, much taller than the rail itself.
-const HIT: f32 = 16.0;
+const HIT: f32 = 14.0;
 /// Space above the seek thumb.
-const RAIL_TOP: f32 = 4.0;
+const RAIL_TOP: f32 = 2.0;
 /// Keep the timestamps just below the knob.
-const LABEL_TOP: f32 = RAIL_TOP + (HIT + KNOB) / 2.0 + 3.0;
+const LABEL_TOP: f32 = RAIL_TOP + (HIT + KNOB) / 2.0 + 2.0;
 /// Height of the elapsed and remaining times.
-const LABEL_HEIGHT: f32 = 14.0;
+const LABEL_HEIGHT: f32 = 13.0;
 /// Height of the seek bar: the rail with the times beneath it.
 pub const SCRUBBER_HEIGHT: f32 = LABEL_TOP + LABEL_HEIGHT;
 /// How far past the rail the pointer may stray and still drag the knob.
@@ -52,9 +52,9 @@ const SETTLED: Duration = Duration::from_millis(400);
 /// Longest a seek's target is held while playing, in case the engine never reports it.
 const SETTLE_LIMIT: Duration = Duration::from_secs(3);
 /// Thickness of the rail.
-const RAIL: f32 = 6.0;
+const RAIL: f32 = 5.0;
 /// Diameter of the knob: large enough to find at a glance and to grab.
-const KNOB: f32 = 18.0;
+const KNOB: f32 = 14.0;
 /// Size of the elapsed and remaining times.
 const TIME_TEXT: f32 = 11.5;
 /// Size of the source-format badge between the times.
@@ -327,7 +327,7 @@ impl Render for Scrubber {
                         let envelope = (std::f32::consts::PI * t).sin();
                         let ripple = (t * 14.0 + phase + offset).sin()
                             + 0.5 * (t * 23.0 - phase * 1.4 + offset * 0.5).sin();
-                        let height = envelope * (10.0 + 4.0 * ripple) * lift * amplitude;
+                        let height = envelope * (8.0 + 3.0 * ripple) * lift * amplitude;
                         path.line_to(gpui::point(base.x + px(width * t), base.y - px(height)));
                     }
                     path.close();

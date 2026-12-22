@@ -24,15 +24,15 @@ use crate::{
 };
 
 /// Largest jacket beside the title, in pixels.
-const ART: f32 = 88.0;
+const ART: f32 = 58.0;
 /// Space between the jacket and the title.
-const ART_GAP: f32 = 18.0;
+const ART_GAP: f32 = 14.0;
 /// Space between the title and the artist line.
-const LINE_GAP: f32 = 4.0;
+const LINE_GAP: f32 = 2.0;
 /// Narrowest window that shows every control in the bar.
-const FULL_MIN_WIDTH: f32 = 1000.0;
+const FULL_MIN_WIDTH: f32 = 960.0;
 /// Narrowest window that shows the now-playing title beside the jacket.
-const COMPACT_MIN_WIDTH: f32 = 860.0;
+const COMPACT_MIN_WIDTH: f32 = 660.0;
 
 /// Narrowest the seek bar shrinks.
 const SCRUBBER_MIN: f32 = 140.0;
@@ -43,35 +43,37 @@ const GAP: f32 = 16.0;
 /// Padding above the bar's content.
 ///
 /// The smaller top padding leaves clearance above the seek bar.
-const PAD_TOP: f32 = 8.0;
+const PAD_TOP: f32 = 6.0;
 /// Padding beside the bar's content.
-const PAD_X: f32 = 22.0;
+const PAD_X: f32 = 18.0;
 /// Padding left of the jacket.
 const PAD_LEFT: f32 = 12.0;
 /// Padding below the bar's content.
-const PAD_BOTTOM: f32 = 12.0;
+const PAD_BOTTOM: f32 = 6.0;
 /// Size of the now-playing title.
-const TITLE_TEXT: f32 = 16.0;
+const TITLE_TEXT: f32 = 14.5;
 /// Size of the now-playing artist line.
-const ARTIST_TEXT: f32 = 13.5;
+const ARTIST_TEXT: f32 = 12.5;
 /// Weight of the now-playing title.
 const TITLE_WEIGHT: FontWeight = FontWeight::SEMIBOLD;
 /// Glyph size on the bar's engraved keys, as a share of a key's diameter.
-const KEY_GLYPH: f32 = 0.55;
+const KEY_GLYPH: f32 = 0.54;
 /// Size of the three transport keys relative to the base button.
-const SKIP_SCALE: f32 = 1.3;
+const SKIP_SCALE: f32 = 0.85;
+/// Size of the secondary engraved keys relative to the base button.
+const KEY_SCALE: f32 = 0.78;
 /// Glyph size on the transport keys, as a share of a key's diameter.
-const SKIP_GLYPH: f32 = 0.69;
+const SKIP_GLYPH: f32 = 0.56;
 /// Width of the sunken rim around the jacket.
-const ART_RIM: f32 = 4.0;
+const ART_RIM: f32 = 3.0;
 /// Corner radius of the rim around a square jacket.
-const ART_CORNER: f32 = 10.0;
+const ART_CORNER: f32 = 9.0;
 /// Height of the seek bar's row under the controls.
 const SCRUB_ROW: f32 = crate::components::scrubber::SCRUBBER_HEIGHT;
 /// Space between the controls row and the seek bar.
-const ROW_GAP: f32 = 6.0;
+const ROW_GAP: f32 = 3.0;
 /// Height of the divider between playback and panel toggles.
-const DIVIDER: f32 = 24.0;
+const DIVIDER: f32 = 20.0;
 
 /// How much of the bar fits in the window's width.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -160,7 +162,7 @@ impl Render for Player {
             self.router.read(cx).route,
             Route::Playlists | Route::Playlist(_) | Route::SmartPlaylist(_)
         ) {
-            crate::tokens::SIDE
+            crate::layout::playlist_sidebar_width(window)
         } else {
             0.0
         };
@@ -168,17 +170,39 @@ impl Render for Player {
         let available = f32::from(crate::layout::viewport(window).width) - side_width;
         let fit = Fit::for_width(available);
         let small = available < 720.;
+        let tight = metrics.player <= 86.0;
+        let pad_top = if tight {
+            5.0
+        } else if metrics.player >= 108.0 {
+            7.0
+        } else {
+            PAD_TOP
+        };
+        let pad_bottom = if tight {
+            4.0
+        } else if metrics.player <= 94.0 {
+            5.0
+        } else {
+            PAD_BOTTOM
+        };
+        let row_gap = if metrics.player <= 94.0 { 2.0 } else { ROW_GAP };
+        // Height of the controls row; the seek bar takes the rest of the bar.
+        let row = (metrics.player - pad_top - pad_bottom - SCRUB_ROW - row_gap).max(34.0);
         let control = metrics
             .scale
-            .min((available / 1000.).clamp(0.8, 1.35))
+            .min((available / 1000.).clamp(0.78, 1.25))
             .min((metrics.player - 10.) / PLAY_BUTTON);
-        // Height of the controls row; the seek bar takes the rest of the bar.
-        let row = metrics.player - PAD_TOP - PAD_BOTTOM - SCRUB_ROW - ROW_GAP;
-        let art = row.min(if fit == Fit::Narrow { BAR_ART } else { ART });
+        let art = row
+            .min(if fit == Fit::Narrow { BAR_ART } else { ART })
+            .round();
+        let art_gap = if fit == Fit::Full { ART_GAP } else { 10.0 };
+        let title_text = if tight { 13.5 } else { TITLE_TEXT };
+        let artist_text = if tight { 11.5 } else { ARTIST_TEXT };
         let radii = gpui::component::window_corner_radii(window, cx);
         let light = glass::is_light(&palette);
         // The jacket sits in a shallow well, so it shrinks by the well's rim.
-        let jacket = art - 2.0 * ART_RIM;
+        let art_rim = if art < 44.0 { 2.5 } else { ART_RIM };
+        let jacket = (art - 2.0 * art_rim).max(24.0);
         let well = |content: gpui::AnyElement| {
             glass::sunk(div(), light)
                 .size(px(art))
@@ -209,7 +233,7 @@ impl Render for Player {
                     .id("now-playing")
                     .flex()
                     .items_center()
-                    .gap(px(ART_GAP))
+                    .gap(px(art_gap))
                     .min_w(px(0.0))
                     .cursor_pointer()
                     .on_click(move |_, _, cx| {
@@ -232,7 +256,7 @@ impl Render for Player {
                         } else {
                             // Lets go of the disc's rotated copies while it is not shown.
                             self.disc.update(cx, |disc, cx| disc.clear(jacket, cx));
-                            cover(image, jacket, ART_CORNER - ART_RIM, &palette)
+                            cover(image, jacket, ART_CORNER - art_rim, &palette)
                         })
                     })
                     .child(
@@ -241,18 +265,20 @@ impl Render for Player {
                             .flex_col()
                             .flex_1()
                             .min_w(px(0.0))
-                            .gap(px(LINE_GAP))
+                            .gap(px(if tight { 2.0 } else { LINE_GAP }))
                             .line_height(gpui::relative(1.25))
                             .when(!fit.shows_title(), |text| text.hidden())
                             .child(
                                 div()
-                                    .text_size(crate::layout::font(TITLE_TEXT))
+                                    .truncate()
+                                    .text_size(crate::layout::font(title_text))
                                     .font_weight(TITLE_WEIGHT)
                                     .child(SharedString::from(Arc::clone(&track.title))),
                             )
                             .child(
                                 div()
-                                    .text_size(crate::layout::font(ARTIST_TEXT))
+                                    .truncate()
+                                    .text_size(crate::layout::font(artist_text))
                                     .text_color(palette.fg2)
                                     .child(SharedString::from(Arc::clone(&track.artist))),
                             ),
@@ -265,14 +291,14 @@ impl Render for Player {
                 .id("now-playing-empty")
                 .flex()
                 .items_center()
-                .gap(px(ART_GAP))
+                .gap(px(art_gap))
                 .min_w(px(0.0))
                 .child({
                     self.disc.update(cx, |disc, cx| disc.clear(jacket, cx));
                     well(if as_disc {
                         self.disc.clone().into_any_element()
                     } else {
-                        cover(None, jacket, ART_CORNER - ART_RIM, &palette)
+                        cover(None, jacket, ART_CORNER - art_rim, &palette)
                     })
                 })
                 .child(
@@ -281,19 +307,21 @@ impl Render for Player {
                         .flex_col()
                         .flex_1()
                         .min_w(px(0.0))
-                        .gap(px(LINE_GAP))
+                        .gap(px(if tight { 2.0 } else { LINE_GAP }))
                         .line_height(gpui::relative(1.25))
                         .when(!fit.shows_title(), |text| text.hidden())
                         .child(
                             div()
-                                .text_size(crate::layout::font(TITLE_TEXT))
+                                .truncate()
+                                .text_size(crate::layout::font(title_text))
                                 .font_weight(TITLE_WEIGHT)
                                 .text_color(palette.fg2)
                                 .child("Not playing"),
                         )
                         .child(
                             div()
-                                .text_size(crate::layout::font(ARTIST_TEXT))
+                                .truncate()
+                                .text_size(crate::layout::font(artist_text))
                                 .text_color(palette.fg2)
                                 .child("—"),
                         ),
@@ -301,8 +329,14 @@ impl Render for Player {
         });
 
         let store = self.store.clone();
-        let skip_edge = (TRANSPORT_BUTTON * SKIP_SCALE * control).min(row).round();
-        let key_edge = (TRANSPORT_BUTTON * control).round();
+        let skip_edge = (TRANSPORT_BUTTON * SKIP_SCALE * control)
+            .clamp(28.0, 38.0)
+            .min((row - 6.0).max(28.0))
+            .round();
+        let key_edge = (TRANSPORT_BUTTON * KEY_SCALE * control)
+            .clamp(26.0, 34.0)
+            .min((row - 8.0).max(26.0))
+            .round();
         self.volume
             .update(cx, |volume, cx| volume.set_edge(key_edge, cx));
         let transport_button =
@@ -318,7 +352,7 @@ impl Render for Player {
         let transport = div()
             .flex()
             .items_center()
-            .gap(px(14.0))
+            .gap(px(if fit == Fit::Full { 8.0 } else { 6.0 }))
             .flex_none()
             .child(transport_button("previous", Icon::Prev, Store::previous))
             .child(transport_button(
@@ -368,11 +402,19 @@ impl Render for Player {
             })
         };
         // A groove cut into the bar: a dark line with a lit one beside it.
-        let divider = glass::groove(light).h(px(DIVIDER)).mx(px(4.0));
+        let divider = glass::groove(light)
+            .h(px(DIVIDER.min((key_edge * 0.7).round())))
+            .mx(px(if small { 2.0 } else { 4.0 }));
         let toggles = div()
             .flex()
             .items_center()
-            .gap(px(8.0))
+            .gap(px(if small {
+                4.0
+            } else if fit == Fit::Compact {
+                6.0
+            } else {
+                8.0
+            }))
             .flex_none()
             .child(key("shuffle", Icon::Shuffle, player.shuffle).on_click({
                 let store = store.clone();
@@ -421,15 +463,15 @@ impl Render for Player {
             .flex()
             .flex_col()
             .flex_none()
-            .gap(px(ROW_GAP))
+            .gap(px(row_gap))
             // The hairline takes one pixel of the top padding, and keeps the bar
             // apart from a dock of the same color above it.
-            .pt(px(PAD_TOP - 1.))
+            .pt(px(pad_top - 1.))
             .border_t_1()
             .border_color(palette.line)
-            .pl(px(if small { 6. } else { PAD_LEFT }))
-            .pr(px(if small { 6. } else { PAD_X }))
-            .pb(px(PAD_BOTTOM))
+            .pl(px(if small { 8. } else { PAD_LEFT }))
+            .pr(px(if small { 10. } else { PAD_X }))
+            .pb(px(pad_bottom))
             .w_full()
             .h(px(metrics.player))
             .bg(palette.bg2)
@@ -445,7 +487,7 @@ impl Render for Player {
                     .flex()
                     .items_center()
                     .h(px(row))
-                    .gap(px(if small { 6. } else { GAP }))
+                    .gap(px(if small { 8. } else { GAP }))
                     .child(side(true).child(info))
                     .child(transport)
                     .child(side(false).child(toggles)),

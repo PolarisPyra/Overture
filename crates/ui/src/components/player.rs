@@ -24,7 +24,7 @@ use crate::{
 };
 
 /// Largest jacket beside the title, in pixels.
-const ART: f32 = 58.0;
+const ART: f32 = 84.0;
 /// Space between the jacket and the title.
 const ART_GAP: f32 = 14.0;
 /// Space between the title and the artist line.
@@ -57,7 +57,7 @@ const TITLE_WEIGHT: FontWeight = FontWeight::SEMIBOLD;
 /// Glyph size on the bar's engraved keys, as a share of a key's diameter.
 const KEY_GLYPH: f32 = 0.54;
 /// Size of the three transport keys relative to the base button.
-const SKIP_SCALE: f32 = 0.85;
+const SKIP_SCALE: f32 = 1.15;
 /// Size of the secondary engraved keys relative to the base button.
 const KEY_SCALE: f32 = 0.78;
 /// Glyph size on the transport keys, as a share of a key's diameter.
@@ -168,24 +168,24 @@ impl Render for Player {
         let available = f32::from(crate::layout::viewport(window).width) - side_width;
         let fit = Fit::for_width(available);
         let small = available < 720.;
-        let tight = metrics.player <= 90.0;
+        let tight = metrics.player <= 102.0;
         let pad_top = if tight {
             6.0
-        } else if metrics.player >= 116.0 {
+        } else if metrics.player >= 134.0 {
             10.0
         } else {
             PAD_TOP
         };
         let pad_bottom = if tight {
             5.0
-        } else if metrics.player <= 100.0 {
+        } else if metrics.player <= 112.0 {
             6.0
         } else {
             PAD_BOTTOM
         };
         let row_gap = if tight {
             6.0
-        } else if metrics.player <= 100.0 {
+        } else if metrics.player <= 112.0 {
             8.0
         } else {
             ROW_GAP
@@ -334,7 +334,7 @@ impl Render for Player {
 
         let store = self.store.clone();
         let skip_edge = (TRANSPORT_BUTTON * SKIP_SCALE * control)
-            .clamp(28.0, 38.0)
+            .clamp(34.0, 54.0)
             .min((row - 6.0).max(28.0))
             .round();
         let key_edge = (TRANSPORT_BUTTON * KEY_SCALE * control)
@@ -356,7 +356,7 @@ impl Render for Player {
         let transport = div()
             .flex()
             .items_center()
-            .gap(px(if fit == Fit::Full { 8.0 } else { 6.0 }))
+            .gap(px(if fit == Fit::Full { 10.0 } else { 6.0 }))
             .flex_none()
             .child(transport_button("previous", Icon::Prev, Store::previous))
             .child(transport_button(

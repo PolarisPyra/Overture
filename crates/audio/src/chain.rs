@@ -25,7 +25,7 @@ use crate::{
 /// Largest volume boost, in dB.
 pub const MAX_BOOST_DB: f64 = 12.0;
 /// Range of the preamp, in dB either way.
-pub const PREAMP_RANGE_DB: f64 = 24.0;
+pub const PREAMP_RANGE_DB: f64 = 30.0;
 /// Time over which gain and balance changes glide, in seconds.
 const GLIDE_SECONDS: f64 = 0.03;
 
@@ -35,7 +35,7 @@ const GLIDE_SECONDS: f64 = 0.03;
 /// Out-of-range values are clamped when applied.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DspSettings {
-    /// Gain before the equalizers, in dB (±24).
+    /// Gain before the equalizers, in dB (±30).
     pub preamp_db: f64,
     /// Extra volume beyond full scale, 0 to +12 dB; the limiter keeps peaks safe.
     pub boost_db: f64,
@@ -106,7 +106,10 @@ impl DspSettings {
         finite_or_zero(preamp + boost + profile)
     }
 
-    /// The equalizer filters that change anything.
+    /// The equalizer filters, or none when together they change nothing.
+    ///
+    /// Flat bands stay in the list next to others, so a band dragged through
+    /// 0 dB keeps its place and its history.
     fn filters(&self) -> Vec<EqFilter> {
         let mut graphic = self.graphic;
         for gain in &mut graphic {
@@ -121,6 +124,9 @@ impl DspSettings {
                     .filter(|filter| filter.enabled)
                     .copied(),
             );
+        }
+        if filters.iter().all(EqFilter::is_flat) {
+            filters.clear();
         }
         filters
     }

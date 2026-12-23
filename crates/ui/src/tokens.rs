@@ -48,7 +48,7 @@ pub const COL_DURATION: f32 = 52.0;
 /// Edge of the cover in a track row.
 pub const THUMB: f32 = 40.0;
 /// Edge of the cover in the player bar.
-pub const BAR_ART: f32 = 54.0;
+pub const BAR_ART: f32 = 64.0;
 /// Edge of the cover in an album hero.
 pub const HERO_ART: f32 = 232.0;
 /// Edge of the round picture in an artist hero.

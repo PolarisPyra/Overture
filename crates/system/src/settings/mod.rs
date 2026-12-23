@@ -40,7 +40,8 @@ pub use cast::CastSettings;
 pub use convert::ConvertSettings;
 #[doc(inline)]
 pub use dsp::{
-    Crossfeed, DspSettings, EqMode, EqProfile, FilterKind, GRAPHIC_BANDS_HZ, ParametricBand,
+    BAND_LIMIT_DB, Crossfeed, DspSettings, EqMode, EqProfile, FilterKind, GRAPHIC_BANDS_HZ,
+    MAX_BANDS, ParametricBand, Speaker,
 };
 #[doc(inline)]
 pub use interface::{

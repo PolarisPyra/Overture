@@ -78,21 +78,21 @@ impl LayoutMetrics {
             };
         let text =
             ((13. + (scale - 1.) * 8.) * f32::from(config.text_scale) / 100.).clamp(12., 21.);
-        // Keep the player bar sleek across every screen size (720p through 4K)
-        // while honoring manual scaling settings.
-        let base_player = (96. * spacing).max(text * 3.0 + 50.);
+        // Tall enough for a readable disc without taking over small screens
+        // (720p through 4K), while honoring manual scaling settings.
+        let base_player = (114. * spacing).max(text * 3.0 + 66.);
         let player_cap = if config.ui_scale == 0 && config.density <= 1 && config.text_scale <= 100
         {
-            (height * 0.12).clamp(84., 122.)
+            (height * 0.14).clamp(96., 144.)
         } else {
-            (height * 0.19).max(86.)
+            (height * 0.22).max(98.)
         };
         Self {
             scale,
             text,
             nav: (46. * spacing).max(text + 27.).round(),
             // Two rows: the controls, and the seek bar with its times under them.
-            player: base_player.min(player_cap).max(84.).round(),
+            player: base_player.min(player_cap).max(96.).round(),
             row: (46. * spacing).max(text * 3.3).round(),
             cover: (132. * spacing).clamp(104., 172.),
         }
@@ -249,18 +249,26 @@ mod tests {
         let qhd = LayoutMetrics::new(2560., 1440., &config);
         let uhd = LayoutMetrics::new(3840., 2160., &config);
 
-        assert!(small.player >= 82. && small.player < laptop.player);
+        assert!(small.player >= 96. && small.player < laptop.player);
         assert!(laptop.player < fhd.player);
-        assert!(fhd.player <= 100., "1080p player stayed sleek: {}", fhd.player);
+        assert!(
+            fhd.player <= 118.,
+            "1080p player stayed sleek: {}",
+            fhd.player
+        );
         assert!(fhd.player < qhd.player);
         assert!(qhd.player < uhd.player);
-        assert!(uhd.player <= 124., "4K player stayed sleek: {}", uhd.player);
+        assert!(uhd.player <= 144., "4K player stayed sleek: {}", uhd.player);
 
         assert!(playlist_sidebar_for(720.) < playlist_sidebar_for(1366.));
         assert!(playlist_sidebar_for(1366.) <= crate::tokens::SIDE);
 
         assert!(small.cover >= 104. && small.cover < fhd.cover);
-        assert!(fhd.cover <= 140., "1080p cover stayed compact: {}", fhd.cover);
+        assert!(
+            fhd.cover <= 140.,
+            "1080p cover stayed compact: {}",
+            fhd.cover
+        );
         assert!(fhd.cover < qhd.cover);
         assert!(qhd.cover < uhd.cover);
         assert!(uhd.cover <= 176., "4K cover stayed compact: {}", uhd.cover);

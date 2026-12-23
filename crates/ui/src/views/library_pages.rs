@@ -281,6 +281,8 @@ pub struct LibraryPage {
     revealed: u64,
     /// Spectrum under the now-playing cover.
     visualizer: Entity<crate::components::visualizer::Visualizer>,
+    /// Sliders of the Equalizer settings.
+    eq_editor: Entity<settings::EqEditor>,
 }
 
 /// Tracks in table order, kept until their input or sort changes.
@@ -305,10 +307,13 @@ impl LibraryPage {
         let visualizer = gpui::AppContext::new(cx, |cx| {
             crate::components::visualizer::Visualizer::new(store.clone(), cx)
         });
+        let eq_editor =
+            gpui::AppContext::new(cx, |cx| settings::EqEditor::new(store.clone(), cx));
         Self {
             store,
             router,
             visualizer,
+            eq_editor,
             settings_scroll: gpui::ScrollHandle::new(),
             songs_list: UniformListScrollHandle::new(),
             search_list: UniformListScrollHandle::new(),
@@ -1185,7 +1190,7 @@ impl LibraryPage {
         } else {
             match section_title {
                 "Styles" => settings::styles(&kit, &config),
-                "Equalizer" => settings::equalizer(&kit, &config, cx),
+                "Equalizer" => settings::equalizer(&kit, &config, &self.eq_editor, cx),
                 "Output" => settings::output(&kit, &config, cx),
                 "Offline & cache" => settings::offline(&kit, cx),
                 "Play on" => settings::play_on(&kit, &config, cx),

@@ -52,7 +52,7 @@ pub enum DockSide {
 ///
 /// Raised when stored values change meaning, so [`Config::from_json`] can carry
 /// older files over.
-pub const SETTINGS_REVISION: u32 = 2;
+pub const SETTINGS_REVISION: u32 = 3;
 
 /// Everything Overture remembers between runs.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -267,6 +267,11 @@ impl Config {
             // than an explicit column count; switch to Auto so grids stay balanced.
             self.album_columns = 0;
         }
+        if revision < 3 {
+            // Equalizer profiles started from ten octave bands; the ones never
+            // touched since take the standard bands.
+            self.dsp = self.dsp.upgraded();
+        }
         self.settings_revision = SETTINGS_REVISION;
         self
     }
@@ -454,6 +459,22 @@ mod tests {
         chosen.playback.gain_mode = GainMode::Album;
         let back = Config::from_json(&chosen.to_json()).unwrap();
         assert_eq!(back.playback.gain_mode, GainMode::Album);
+    }
+
+    #[test]
+    fn untouched_equalizer_profiles_are_upgraded_once() {
+        let mut config = Config::default();
+        config.dsp.profiles = vec![crate::settings::EqProfile::graphic("Mine", [0.0; 10])];
+        let current = Config::from_json(&config.to_json()).unwrap();
+        assert_eq!(current.dsp.profiles, config.dsp.profiles);
+
+        config.settings_revision = 2;
+        let upgraded = Config::from_json(&config.to_json()).unwrap();
+        assert_eq!(
+            upgraded.dsp.profiles,
+            [crate::settings::EqProfile::flat("Mine")]
+        );
+        assert_eq!(upgraded.settings_revision, SETTINGS_REVISION);
     }
 
     #[test]

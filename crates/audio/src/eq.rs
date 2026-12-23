@@ -61,6 +61,29 @@ pub enum Width {
     Slope(f64),
 }
 
+/// Which speaker of a stereo stream a filter acts on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Speaker {
+    /// Every channel.
+    #[default]
+    Both,
+    /// Only the first channel.
+    Left,
+    /// Only the second channel.
+    Right,
+}
+
+impl Speaker {
+    /// Whether a filter for this speaker acts on the channel at `index`.
+    pub(crate) fn covers(self, index: usize) -> bool {
+        match self {
+            Self::Both => true,
+            Self::Left => index == 0,
+            Self::Right => index == 1,
+        }
+    }
+}
+
 /// One filter of a graphic or parametric equalizer.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EqFilter {
@@ -72,6 +95,8 @@ pub struct EqFilter {
     pub gain_db: f64,
     /// Bandwidth.
     pub width: Width,
+    /// Channels the filter acts on.
+    pub speaker: Speaker,
     /// Whether the filter is applied.
     pub enabled: bool,
 }
@@ -85,8 +110,18 @@ impl EqFilter {
             frequency,
             gain_db,
             width: Width::Q(q),
+            speaker: Speaker::Both,
             enabled: true,
         }
+    }
+
+    /// Whether this filter leaves the sound unchanged: a bell or shelf at 0 dB.
+    #[must_use]
+    pub fn is_flat(&self) -> bool {
+        matches!(
+            self.kind,
+            FilterKind::Peaking | FilterKind::LowShelf | FilterKind::HighShelf
+        ) && self.gain_db.abs() < f64::EPSILON
     }
 
     /// Gain of this filter alone at `frequency` for a stream at `rate` Hz, in dB.
@@ -94,6 +129,43 @@ impl EqFilter {
     pub fn response_db(&self, frequency: f64, rate: u32) -> f64 {
         Coefficients::design(self, f64::from(rate)).magnitude_db(frequency, f64::from(rate))
     }
+}
+
+/// Points per decade at which [`peak_boost_db`] samples the response.
+///
+/// Dense enough to land within a fraction of a dB of any audible peak; the
+/// centers of the filters are sampled on top for very narrow ones.
+const PEAK_POINTS_PER_DECADE: u32 = 80;
+
+/// The highest gain `filters` reach together on either speaker, in dB, at least 0.
+///
+/// This is the true peak of the summed response between 20 Hz and 20 kHz for a
+/// stream at `rate` Hz, so filters that overlap count together and filters
+/// that cancel do not count at all.
+#[must_use]
+pub fn peak_boost_db(filters: &[EqFilter], rate: u32) -> f64 {
+    let rate = f64::from(rate);
+    let designs: Vec<(Speaker, Coefficients)> = filters
+        .iter()
+        .filter(|filter| filter.enabled)
+        .map(|filter| (filter.speaker, Coefficients::design(filter, rate)))
+        .collect();
+    let grid = (0..=PEAK_POINTS_PER_DECADE * 3)
+        .map(|step| 20.0 * 10.0_f64.powf(f64::from(step) / f64::from(PEAK_POINTS_PER_DECADE)));
+    let centers = filters
+        .iter()
+        .map(|filter| filter.frequency)
+        .filter(|frequency| (20.0..=20_000.0).contains(frequency));
+    grid.chain(centers)
+        .flat_map(|frequency| [(frequency, 0), (frequency, 1)])
+        .map(|(frequency, channel)| {
+            designs
+                .iter()
+                .filter(|(speaker, _)| speaker.covers(channel))
+                .map(|(_, design)| design.magnitude_db(frequency, rate))
+                .sum::<f64>()
+        })
+        .fold(0.0, f64::max)
 }
 
 /// Center frequencies of the 10-band graphic equalizer, in Hz.
@@ -170,6 +242,11 @@ impl EqProfile {
     /// [`fit_graphic_eq`]. A profile with only a `GraphicEQ:` line and no
     /// preamp gets a preamp that cancels its largest boost.
     ///
+    /// `Channel:` lines limit what follows to the left or right speaker;
+    /// what they give to speakers a stereo stream lacks is left out. The
+    /// profile has one preamp, so of differing left and right ones the lower,
+    /// which cannot clip, is kept.
+    ///
     /// # Errors
     ///
     /// Returns [`ProfileError`] for a filter or graphic line that cannot be read.
@@ -177,6 +254,8 @@ impl EqProfile {
         let mut profile = Self::default();
         let mut has_preamp = false;
         let mut graphic_peak: Option<f64> = None;
+        let mut scope = Some(Speaker::Both);
+        let (mut left_db, mut right_db) = (0.0, 0.0);
         for (index, raw) in text.lines().enumerate() {
             let line_number = index + 1;
             let line = raw.trim().trim_start_matches('\u{feff}');
@@ -187,18 +266,38 @@ impl EqProfile {
                 continue;
             };
             let head = head.trim().to_ascii_lowercase();
+            if head == "channel" {
+                scope = parse_channels(rest);
+                continue;
+            }
+            let Some(speaker) = scope else {
+                continue;
+            };
             if head == "preamp" {
-                profile.preamp_db += parse_preamp(rest, line_number)?;
+                let gain = parse_preamp(rest, line_number)?;
+                match speaker {
+                    Speaker::Both => profile.preamp_db += gain,
+                    Speaker::Left => left_db += gain,
+                    Speaker::Right => right_db += gain,
+                }
                 has_preamp = true;
             } else if head == "filter" || head.starts_with("filter ") {
-                profile.filters.push(parse_filter(rest, line_number)?);
+                profile.filters.push(EqFilter {
+                    speaker,
+                    ..parse_filter(rest, line_number)?
+                });
             } else if head == "graphiceq" {
                 let points = parse_points(rest, line_number)?;
                 let peak = points.iter().map(|&(_, gain)| gain).fold(0.0, f64::max);
                 graphic_peak = Some(graphic_peak.unwrap_or(0.0).max(peak));
-                profile.filters.extend(fit_graphic_eq(&points));
+                profile.filters.extend(
+                    fit_graphic_eq(&points)
+                        .into_iter()
+                        .map(|filter| EqFilter { speaker, ..filter }),
+                );
             }
         }
+        profile.preamp_db += f64::min(left_db, right_db);
         if !has_preamp && let Some(peak) = graphic_peak {
             profile.preamp_db = -peak;
         }
@@ -210,7 +309,17 @@ impl EqProfile {
     pub fn to_apo(&self) -> String {
         let mut text = String::new();
         let _ = writeln!(text, "Preamp: {} dB", number(self.preamp_db, 1));
+        let mut speaker = Speaker::Both;
         for (index, filter) in self.filters.iter().enumerate() {
+            if filter.speaker != speaker {
+                speaker = filter.speaker;
+                let channel = match speaker {
+                    Speaker::Both => "ALL",
+                    Speaker::Left => "L",
+                    Speaker::Right => "R",
+                };
+                let _ = writeln!(text, "Channel: {channel}");
+            }
             let state = if filter.enabled { "ON" } else { "OFF" };
             let _ = write!(text, "Filter {}: {state} ", index + 1);
             let code = match filter.kind {
@@ -391,6 +500,25 @@ fn parse_number(text: &str, line: usize) -> Result<f64, ProfileError> {
         .ok_or_else(|| ProfileError::new(line, format!("\"{text}\" is not a number")))
 }
 
+/// Reads the speakers of a `Channel:` line; `None` when a stereo stream has none of them.
+fn parse_channels(text: &str) -> Option<Speaker> {
+    let (mut left, mut right) = (false, false);
+    for name in text.split_whitespace() {
+        match name.to_ascii_uppercase().as_str() {
+            "ALL" => (left, right) = (true, true),
+            "L" | "1" => left = true,
+            "R" | "2" => right = true,
+            _ => {}
+        }
+    }
+    match (left, right) {
+        (true, true) => Some(Speaker::Both),
+        (true, false) => Some(Speaker::Left),
+        (false, true) => Some(Speaker::Right),
+        (false, false) => None,
+    }
+}
+
 /// Reads the part of a `Filter:` line after the colon.
 fn parse_filter(text: &str, line: usize) -> Result<EqFilter, ProfileError> {
     let tokens: Vec<&str> = text.split_whitespace().collect();
@@ -482,6 +610,7 @@ fn parse_filter(text: &str, line: usize) -> Result<EqFilter, ProfileError> {
         frequency,
         gain_db,
         width: width.unwrap_or(default_width),
+        speaker: Speaker::Both,
         enabled,
     })
 }
@@ -597,10 +726,51 @@ mod tests {
                 frequency: 8_000.0,
                 gain_db: -2.0,
                 width: Width::Slope(0.5),
+                speaker: Speaker::Both,
                 enabled: true,
             }],
         };
         assert_eq!(EqProfile::parse(&slope.to_apo()).unwrap(), slope);
+    }
+
+    #[test]
+    fn channel_lines_choose_the_speaker() {
+        let text = "Preamp: -2 dB\n\
+            Filter: ON PK Fc 100 Hz Gain 1 dB Q 1\n\
+            Channel: L\n\
+            Preamp: -1 dB\n\
+            Filter: ON PK Fc 200 Hz Gain 2 dB Q 1\n\
+            Channel: R\n\
+            Preamp: -3 dB\n\
+            Filter: ON PK Fc 300 Hz Gain 3 dB Q 1\n\
+            Channel: SUB\n\
+            Filter: ON PK Fc 40 Hz Gain 9 dB Q 1\n\
+            Channel: L R\n\
+            Filter: ON PK Fc 400 Hz Gain 4 dB Q 1\n";
+        let profile = EqProfile::parse(text).unwrap();
+        let speakers: Vec<Speaker> = profile.filters.iter().map(|f| f.speaker).collect();
+        assert_eq!(
+            speakers,
+            [Speaker::Both, Speaker::Left, Speaker::Right, Speaker::Both]
+        );
+        assert!((profile.preamp_db + 5.0).abs() < 1e-9);
+        assert_eq!(EqProfile::parse(&profile.to_apo()).unwrap(), profile);
+    }
+
+    #[test]
+    fn peak_boost_adds_overlaps_per_speaker() {
+        let left = EqFilter {
+            speaker: Speaker::Left,
+            ..EqFilter::peaking(1_000.0, 6.0, 1.0)
+        };
+        let right = EqFilter {
+            speaker: Speaker::Right,
+            ..left
+        };
+        assert!((peak_boost_db(&[left, right], 48_000) - 6.0).abs() < 0.05);
+        assert!((peak_boost_db(&[left, left], 48_000) - 12.0).abs() < 0.05);
+        assert!(peak_boost_db(&[EqFilter::peaking(1_000.0, -6.0, 1.0)], 48_000) < 0.05);
+        assert!(peak_boost_db(&[], 48_000).abs() < 1e-9);
     }
 
     #[test]

@@ -89,22 +89,53 @@ pub fn dsp_settings(config: &Config) -> DspSettings {
     };
     if let Some(profile) = config.dsp.active() {
         dsp.preamp_db = f64::from(profile.preamp_db);
+        // On the engine's own profile preamp, which adds to the user's.
+        let guard_db = if config.dsp.eq_prevent_clipping {
+            -clipping_db(profile)
+        } else {
+            0.0
+        };
         match profile.mode {
             settings::EqMode::Graphic => {
                 dsp.graphic = profile
                     .graphic
                     .map(|gain| f64::from(gain).clamp(-eq::GRAPHIC_LIMIT_DB, eq::GRAPHIC_LIMIT_DB));
+                dsp.parametric = (guard_db < 0.0).then(|| eq::EqProfile {
+                    preamp_db: guard_db,
+                    filters: Vec::new(),
+                });
             }
             settings::EqMode::Parametric => {
                 dsp.parametric = Some(eq::EqProfile {
-                    // The chain applies the preamp itself.
-                    preamp_db: 0.0,
+                    preamp_db: guard_db,
                     filters: profile.parametric.iter().map(filter).collect(),
                 });
             }
         }
     }
     dsp
+}
+
+/// Sample rate the peak of a profile is worked out at.
+///
+/// The response below 20 kHz hardly differs at other rates.
+const PEAK_RATE: u32 = 48_000;
+
+/// How far `profile` lifts its loudest frequency past full scale, in dB, at least 0.
+#[must_use]
+pub fn clipping_db(profile: &settings::EqProfile) -> f64 {
+    let filters: Vec<EqFilter> = profile.bands().iter().map(filter).collect();
+    (eq::peak_boost_db(&filters, PEAK_RATE) + f64::from(profile.preamp_db)).max(0.0)
+}
+
+/// A stored profile in the format of Equalizer APO, which Peace and `AutoEQ` share.
+#[must_use]
+pub fn exported_profile(profile: &settings::EqProfile) -> String {
+    eq::EqProfile {
+        preamp_db: f64::from(profile.preamp_db),
+        filters: profile.bands().iter().map(filter).collect(),
+    }
+    .to_apo()
 }
 
 /// One stored parametric band as an engine filter.
@@ -123,6 +154,11 @@ fn filter(band: &settings::ParametricBand) -> EqFilter {
         frequency: f64::from(band.frequency_hz),
         gain_db: f64::from(band.gain_db),
         width: Width::Q(f64::from(band.q)),
+        speaker: match band.speaker {
+            settings::Speaker::Both => eq::Speaker::Both,
+            settings::Speaker::Left => eq::Speaker::Left,
+            settings::Speaker::Right => eq::Speaker::Right,
+        },
         enabled: band.enabled,
     }
 }
@@ -151,6 +187,11 @@ pub fn imported_profile(name: &str, profile: &eq::EqProfile) -> settings::EqProf
             Width::Q(q) => q as f32,
             // A shelf slope has no direct Q; the Butterworth value is the neutral choice.
             Width::Slope(_) => std::f32::consts::FRAC_1_SQRT_2,
+        },
+        speaker: match filter.speaker {
+            eq::Speaker::Both => settings::Speaker::Both,
+            eq::Speaker::Left => settings::Speaker::Left,
+            eq::Speaker::Right => settings::Speaker::Right,
         },
     };
     settings::EqProfile {
@@ -339,6 +380,28 @@ impl Store {
         }
     }
 
+    /// Writes the equalizer profile `name` to `path` for Equalizer APO, Peace or Overture.
+    ///
+    /// Returns whether it was written; a failure is reported in [`Store::error`].
+    pub fn export_eq_profile(
+        &mut self,
+        name: &str,
+        path: &std::path::Path,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(profile) = self.config.dsp.profile(name) else {
+            return false;
+        };
+        match std::fs::write(path, exported_profile(profile)) {
+            Ok(()) => true,
+            Err(error) => {
+                self.error = Some(format!("Cannot export the equalizer profile: {error}").into());
+                cx.notify();
+                false
+            }
+        }
+    }
+
     /// The output devices found by the last [`Store::refresh_output_devices`].
     #[must_use]
     pub fn output_devices(&self) -> &[DeviceInfo] {
@@ -419,11 +482,41 @@ mod tests {
     fn the_active_profile_reaches_the_chain_only_when_the_equalizer_is_on() {
         let mut config = Config::default();
         config.dsp.active_profile = "Bass boost".to_owned();
-        assert_eq!(dsp_settings(&config).graphic, [0.0; 10]);
+        assert_eq!(dsp_settings(&config).parametric, None);
         config.dsp.eq_enabled = true;
-        let graphic = dsp_settings(&config).graphic;
-        assert!((graphic[0] - 6.0).abs() < f64::EPSILON);
-        assert!(graphic[9].abs() < f64::EPSILON);
+        let filters = dsp_settings(&config).parametric.unwrap().filters;
+        assert!((filters[1].gain_db - 5.5).abs() < f64::EPSILON);
+        assert!(filters[12].gain_db.abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn clipping_prevention_lowers_the_gain_by_what_would_clip() {
+        let mut config = Config::default();
+        config.dsp.eq_enabled = true;
+        config.dsp.eq_prevent_clipping = true;
+        // The flat profile leaves playback bit-perfect.
+        assert!(dsp_settings(&config).is_neutral());
+        let mut profile = settings::EqProfile {
+            preamp_db: -2.0,
+            ..settings::EqProfile::default()
+        };
+        if let Some(band) = profile.bands_mut(settings::Speaker::Both).nth(5) {
+            band.gain_db = 8.0;
+        }
+        config.dsp.upsert_profile(profile);
+        let guard = |config: &Config| dsp_settings(config).parametric.unwrap().preamp_db;
+        assert!((guard(&config) + 6.0).abs() < 0.1);
+        config.dsp.eq_prevent_clipping = false;
+        assert!(guard(&config).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn exported_profiles_import_unchanged() {
+        let mut profile = settings::EqProfile::graphic("Mine", [3.0; 10]);
+        profile.preamp_db = -4.5;
+        profile.add_band(settings::Speaker::Left, 0);
+        let parsed = eq::EqProfile::parse(&exported_profile(&profile)).unwrap();
+        assert_eq!(imported_profile("Mine", &parsed), profile);
     }
 
     #[test]

@@ -6,6 +6,7 @@
 // Rust guideline compliant 2026-10-09
 
 mod app;
+mod eq_editor;
 mod services;
 mod sound;
 mod updates;
@@ -19,6 +20,7 @@ use overture_system::Config;
 
 pub(crate) use self::{
     app::{appearance_rows, shortcuts, styles, window},
+    eq_editor::EqEditor,
     services::{device_sync, library_rows, offline, play_on},
     sound::{equalizer, output, playback},
     updates::updates,

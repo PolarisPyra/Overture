@@ -461,7 +461,7 @@ pub(super) fn trigger_export(
 }
 
 /// Replaces path separators so a playlist name makes a safe default export filename.
-fn safe_filename(name: &str) -> String {
+pub(super) fn safe_filename(name: &str) -> String {
     let cleaned: String = name
         .trim()
         .chars()

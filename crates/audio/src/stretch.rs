@@ -13,7 +13,7 @@
 
 use crate::{
     biquad::FilterBank,
-    eq::{EqFilter, FilterKind, Width},
+    eq::{EqFilter, FilterKind, Speaker, Width},
 };
 
 /// Slowest supported playback speed.
@@ -307,6 +307,7 @@ impl PitchShifter {
                 frequency: ANTI_ALIAS_FRACTION * f64::from(self.rate) / ratio,
                 gain_db: 0.0,
                 width: Width::Q(BUTTERWORTH_Q),
+                speaker: Speaker::Both,
                 enabled: true,
             };
             vec![lowpass, lowpass]

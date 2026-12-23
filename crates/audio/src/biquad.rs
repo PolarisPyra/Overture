@@ -179,6 +179,8 @@ pub(crate) struct FilterBank {
     previous: Vec<Vec<Section>>,
     fade_left: usize,
     fade_len: usize,
+    /// The latest filters asked for while a fade was still running.
+    pending: Option<Vec<EqFilter>>,
 }
 
 impl FilterBank {
@@ -186,18 +188,42 @@ impl FilterBank {
     ///
     /// Nothing happens when they match what is running. A change of rate or
     /// channel count restarts the filters; a change of filters crossfades.
+    /// A change that comes during a crossfade waits for it to end, and only
+    /// the last one is kept, so a dragged slider glides instead of jumping.
     pub(crate) fn configure(&mut self, filters: &[EqFilter], channels: usize, rate: u32) {
         let rate = f64::from(rate);
         let active: Vec<EqFilter> = filters.iter().copied().filter(|f| f.enabled).collect();
-        if active == self.designs && channels == self.channels && (rate - self.rate).abs() < 0.5 {
+        let format_changed = channels != self.channels || (rate - self.rate).abs() >= 0.5;
+        self.pending = None;
+        if active == self.designs && !format_changed {
             return;
         }
-        let sections: Vec<Section> = active
-            .iter()
-            .map(|filter| Section::new(Coefficients::design(filter, rate)))
-            .collect();
+        if self.fade_left > 0 && !format_changed {
+            self.pending = Some(active);
+            return;
+        }
+        self.switch(active, channels, rate);
+    }
+
+    /// Starts running `active`, crossfading from the current filters.
+    fn switch(&mut self, active: Vec<EqFilter>, channels: usize, rate: f64) {
         let format_changed = channels != self.channels || (rate - self.rate).abs() >= 0.5;
-        let mut next = vec![sections; channels];
+        // Filters for the other speaker stay in the list as identities, so
+        // every channel keeps the order of the designs.
+        let mut next: Vec<Vec<Section>> = (0..channels)
+            .map(|channel| {
+                active
+                    .iter()
+                    .map(|filter| {
+                        Section::new(if filter.speaker.covers(channel) {
+                            Coefficients::design(filter, rate)
+                        } else {
+                            Coefficients::IDENTITY
+                        })
+                    })
+                    .collect()
+            })
+            .collect();
         if format_changed || self.current.iter().all(Vec::is_empty) {
             self.previous.clear();
             self.fade_left = 0;
@@ -211,7 +237,15 @@ impl FilterBank {
             // Carry the history so the new design starts close to where the old one is.
             for (channel, sections) in next.iter_mut().enumerate() {
                 for (index, section) in sections.iter_mut().enumerate() {
-                    if let Some(old) = self.current[channel].get(index) {
+                    // Another filter's history would ring in this one, so a slot
+                    // that changed its role starts silent under the crossfade.
+                    let same_role = self.designs.get(index).is_some_and(|old| {
+                        let new = &active[index];
+                        old.kind == new.kind
+                            && old.speaker == new.speaker
+                            && (0.5..=2.0).contains(&(new.frequency / old.frequency))
+                    });
+                    if let Some(old) = self.current[channel].get(index).filter(|_| same_role) {
                         section.s1 = old.s1;
                         section.s2 = old.s2;
                     }
@@ -258,6 +292,9 @@ impl FilterBank {
             }
             if self.fade_left == 0 && !self.previous.is_empty() {
                 self.previous.clear();
+                if let Some(filters) = self.pending.take() {
+                    self.switch(filters, channels, self.rate);
+                }
             }
         }
     }
@@ -270,6 +307,7 @@ fn fade_frames(rate: f64) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::eq::Speaker;
 
     fn filter(kind: FilterKind, frequency: f64, gain_db: f64, width: Width) -> EqFilter {
         EqFilter {
@@ -277,6 +315,7 @@ mod tests {
             frequency,
             gain_db,
             width,
+            speaker: Speaker::Both,
             enabled: true,
         }
     }
@@ -371,6 +410,59 @@ mod tests {
             44_100.0,
         );
         assert_eq!(c, Coefficients::IDENTITY);
+    }
+
+    #[test]
+    fn one_speaker_filters_leave_the_other_alone() {
+        let mut bank = FilterBank::default();
+        let left = EqFilter {
+            speaker: Speaker::Left,
+            ..filter(FilterKind::Peaking, 1_000.0, 12.0, Width::Q(1.0))
+        };
+        bank.configure(&[left], 2, 48_000);
+        let tone: Vec<f64> = (0..9_600)
+            .flat_map(|n| {
+                let sample = 0.1 * (2.0 * PI * 1_000.0 * f64::from(n) / 48_000.0).sin();
+                [sample, sample]
+            })
+            .collect();
+        let mut out = tone.clone();
+        bank.process(&mut out);
+        for (frame, dry) in out.as_chunks::<2>().0.iter().zip(tone.as_chunks::<2>().0) {
+            assert!((frame[1] - dry[1]).abs() < 1e-12);
+        }
+        let peak = out[9_600..]
+            .iter()
+            .step_by(2)
+            .fold(0.0_f64, |m, s| m.max(s.abs()));
+        assert!((20.0 * (peak / 0.1).log10() - 12.0).abs() < 0.2);
+    }
+
+    #[test]
+    fn dragging_a_band_never_jumps_and_ends_on_the_last_value() {
+        let mut bank = FilterBank::default();
+        let at = |gain| [filter(FilterKind::Peaking, 1_000.0, gain, Width::Q(1.0))];
+        bank.configure(&at(-12.0), 1, 48_000);
+        let mut out: Vec<f64> = (0..48_000)
+            .map(|n| 0.25 * (2.0 * PI * 1_000.0 * f64::from(n) / 48_000.0).sin())
+            .collect();
+        // A new gain every 5 ms, far faster than one crossfade.
+        for (step, block) in out.chunks_mut(240).enumerate() {
+            if step <= 60 {
+                bank.configure(&at(step as f64 * 0.2 - 12.0), 1, 48_000);
+            }
+            bank.process(block);
+        }
+        let largest_step = out
+            .windows(2)
+            .map(|pair| (pair[1] - pair[0]).abs())
+            .fold(0.0, f64::max);
+        assert!(
+            largest_step < 0.25 * 2.0 * PI * 1_000.0 / 48_000.0 * 1.1,
+            "{largest_step}"
+        );
+        let tail = out[40_000..].iter().fold(0.0_f64, |m, s| m.max(s.abs()));
+        assert!((20.0 * (tail / 0.25).log10()).abs() < 0.1, "{tail}");
     }
 
     #[test]

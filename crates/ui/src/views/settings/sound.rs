@@ -2,36 +2,29 @@
 
 // Rust guideline compliant 2026-10-09
 
-use std::time::Duration;
+use std::{path::PathBuf, rc::Rc, time::Duration};
 
-use gpui::{
-    AnyElement, App, ElementId, InteractiveElement as _, IntoElement as _, ParentElement as _,
-    PathPromptOptions, SharedString, StatefulInteractiveElement as _, Styled as _, div, px,
-};
+use gpui::{AnyElement, App, Entity, IntoElement as _, PathPromptOptions, SharedString, Window};
 use overture_system::{
     Config,
-    settings::{
-        DeviceSettings, EqMode, EqProfile, FilterKind, GRAPHIC_BANDS_HZ, GainMode, TransitionMode,
-    },
+    settings::{DeviceSettings, EqProfile, GainMode, TransitionMode},
 };
 
-use super::{Kit, prompt_path, signed};
+use super::{
+    Kit,
+    eq_editor::{EqEditor, change_with_undo, edit_profile},
+    prompt_path, signed,
+};
 use crate::{
-    assets::{Icon, icon},
-    components::controls::switch,
-    store::tuning,
+    assets::Icon,
+    components::{
+        controls::switch,
+        dialog::{Prompt, PromptDialog},
+        toast,
+    },
+    store::{Store, tuning},
+    views::playlists::safe_filename,
 };
-
-/// Name of the profile that edits to a preset are kept in.
-const CUSTOM_PROFILE: &str = "Custom";
-/// Largest boost or cut of a graphic band the engine applies, in dB.
-const BAND_LIMIT_DB: f32 = 12.0;
-/// Height of the bar showing one band's gain.
-const BAND_BAR_HEIGHT: f32 = 132.0;
-/// Width of the bar showing one band's gain.
-const BAND_BAR_WIDTH: f32 = 6.0;
-/// Size of the buttons above and below a band's bar.
-const BAND_BUTTON: f32 = 34.0;
 
 /// Sleep timer lengths offered, in minutes.
 const SLEEP_MINUTES: [u64; 5] = [15, 30, 45, 60, 90];
@@ -224,132 +217,155 @@ pub(crate) fn playback(kit: &Kit<'_>, config: &Config, cx: &mut App) -> AnyEleme
     )
 }
 
-/// Changes the active equalizer profile, moving edits of a preset into [`CUSTOM_PROFILE`].
-fn edit_profile(config: &mut Config, edit: impl FnOnce(&mut EqProfile)) {
-    let mut profile = config
-        .dsp
-        .profile(&config.dsp.active_profile)
-        .cloned()
-        .unwrap_or_default();
-    CUSTOM_PROFILE.clone_into(&mut profile.name);
-    edit(&mut profile);
-    config.dsp.upsert_profile(profile);
-    CUSTOM_PROFILE.clone_into(&mut config.dsp.active_profile);
+/// Asks for a profile name and hands it to `apply`, which returns whether it was free.
+fn prompt_name(
+    title: &'static str,
+    confirm: &'static str,
+    name: String,
+    store: Entity<Store>,
+    apply: impl Fn(&mut Config, &str) -> bool + 'static,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let on_submit = move |name: String, _: String, _: &mut Window, cx: &mut App| {
+        let mut free = false;
+        store.update(cx, |store, cx| {
+            store.change_settings(|config| free = apply(config, &name), cx);
+        });
+        if !free {
+            toast::show(
+                format!("There is already a profile named “{name}”"),
+                None,
+                cx,
+            );
+        }
+    };
+    PromptDialog::open(
+        Prompt {
+            title: title.into(),
+            confirm: confirm.into(),
+            name,
+            description: None,
+            on_submit: Rc::new(on_submit),
+        },
+        window,
+        cx,
+    );
 }
 
-/// A band's frequency as "31", "1k" or "16k".
-fn band_label(hz: f32) -> String {
-    if hz >= 1_000.0 {
-        format!("{:.0}k", hz / 1_000.0)
-    } else {
-        format!("{hz:.0}")
-    }
+/// Asks where to write the profile `name` and exports it for Equalizer APO.
+fn export_profile(store: Entity<Store>, name: String, cx: &mut App) {
+    let directory = std::env::var_os("HOME").map_or_else(|| PathBuf::from("."), PathBuf::from);
+    let suggested = format!("{}.txt", safe_filename(&name));
+    let prompt = cx.prompt_for_new_path(&directory, Some(&suggested));
+    cx.spawn(async move |cx| {
+        if let Ok(Ok(Some(path))) = prompt.await {
+            cx.update(|cx| {
+                if store.update(cx, |store, cx| store.export_eq_profile(&name, &path, cx)) {
+                    toast::show(format!("Exported “{name}”"), None, cx);
+                }
+            });
+        }
+    })
+    .detach();
 }
 
-/// One graphic band: a raise button, a bar showing the gain, a lower button and the frequency.
-fn band_column(kit: &Kit<'_>, index: usize, gain: f32) -> AnyElement {
-    let palette = kit.palette;
-    let button = |name: &'static str, glyph: Icon, direction: f32| {
-        let store = kit.store.clone();
-        div()
-            .id(name)
-            .size(px(BAND_BUTTON))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(8.0))
-            .bg(palette.bg3)
-            .cursor_pointer()
-            .hover(|style| style.bg(palette.bg4))
-            .child(icon(glyph, 12.0, palette.fg))
-            .on_click(move |_, _, cx| {
-                store.update(cx, |store, cx| {
-                    store.change_settings(
-                        |config| {
-                            edit_profile(config, |profile| {
-                                profile.mode = EqMode::Graphic;
-                                profile.graphic[index] = (profile.graphic[index] + direction)
-                                    .clamp(-BAND_LIMIT_DB, BAND_LIMIT_DB);
-                            });
-                        },
-                        cx,
-                    );
+/// The buttons that save, rename, export, reset and delete the `active` profile.
+fn profile_actions(kit: &Kit<'_>, active: &EqProfile) -> AnyElement {
+    let own = !EqProfile::is_preset_name(&active.name);
+    let (store, profile) = (kit.store.clone(), active.clone());
+    let save = kit.button("eq-save", "Save as", None, true, move |window, cx| {
+        let profile = profile.clone();
+        prompt_name(
+            "Save profile as",
+            "Save",
+            String::new(),
+            store.clone(),
+            move |config, name| {
+                let free = config.dsp.profile(name).is_none();
+                if free {
+                    config.dsp.upsert_profile(EqProfile {
+                        name: name.to_owned(),
+                        ..profile.clone()
+                    });
+                    name.clone_into(&mut config.dsp.active_profile);
+                }
+                free
+            },
+            window,
+            cx,
+        );
+    });
+    let (store, name) = (kit.store.clone(), active.name.clone());
+    let rename = kit.button(
+        "eq-rename",
+        "Rename",
+        Some(Icon::Pencil),
+        own,
+        move |window, cx| {
+            let from = name.clone();
+            prompt_name(
+                "Rename profile",
+                "Rename",
+                name.clone(),
+                store.clone(),
+                move |config, to| config.dsp.rename_profile(&from, to),
+                window,
+                cx,
+            );
+        },
+    );
+    let (store, name) = (kit.store.clone(), active.name.clone());
+    let export = kit.button(
+        "eq-export",
+        "Export",
+        Some(Icon::Export),
+        true,
+        move |_, cx| {
+            export_profile(store.clone(), name.clone(), cx);
+        },
+    );
+    let store = kit.store.clone();
+    let reset = kit.button("eq-flat", "Reset to flat", None, true, move |_, cx| {
+        change_with_undo(
+            &store,
+            "Reset the equalizer",
+            |config| {
+                edit_profile(config, |profile| {
+                    *profile = EqProfile::flat(&profile.name);
                 });
-            })
-    };
-    let half = BAND_BAR_HEIGHT / 2.0;
-    let length = (gain.abs() / BAND_LIMIT_DB).min(1.0) * half;
-    let fill = div()
-        .absolute()
-        .left(px(0.0))
-        .w(px(BAND_BAR_WIDTH))
-        .h(px(length.max(2.0)))
-        .rounded(px(BAND_BAR_WIDTH / 2.0))
-        .bg(palette.accent);
-    // Boosts grow up from the middle of the bar, cuts grow down.
-    let fill = if gain >= 0.0 {
-        fill.top(px(half - length.max(2.0)))
-    } else {
-        fill.top(px(half))
-    };
-    div()
-        .id(ElementId::NamedInteger("eq-band".into(), index as u64))
-        .flex_1()
-        .min_w(px(BAND_BUTTON))
-        .flex()
-        .flex_col()
-        .items_center()
-        .gap(px(6.0))
-        .child(
-            div()
-                .text_size(crate::layout::font(12.0))
-                .text_color(palette.fg2)
-                .child(format!("{gain:+.0}")),
-        )
-        .child(button("raise", Icon::CaretUp, 1.0))
-        .child(
-            div()
-                .relative()
-                .w(px(BAND_BAR_WIDTH))
-                .h(px(BAND_BAR_HEIGHT))
-                .rounded(px(BAND_BAR_WIDTH / 2.0))
-                .bg(palette.bg4)
-                .child(fill),
-        )
-        .child(button("lower", Icon::CaretDown, -1.0))
-        .child(
-            div()
-                .text_size(crate::layout::font(12.0))
-                .text_color(palette.fg2)
-                .child(band_label(GRAPHIC_BANDS_HZ[index])),
-        )
-        .into_any_element()
+            },
+            cx,
+        );
+    });
+    let (store, name) = (kit.store.clone(), active.name.clone());
+    let delete = kit.button(
+        "eq-delete",
+        "Delete",
+        Some(Icon::Trash),
+        own,
+        move |_, cx| {
+            change_with_undo(
+                &store,
+                format!("Deleted “{name}”"),
+                |config| {
+                    config.dsp.remove_profile(&name);
+                },
+                cx,
+            );
+        },
+    );
+    kit.cluster(vec![save, rename, export, reset, delete])
 }
 
-/// What a parametric filter does, as "Peak 1000 Hz +3.0 dB Q 1.41".
-fn filter_line(band: &overture_system::settings::ParametricBand) -> String {
-    let kind = match band.kind {
-        FilterKind::Peak => "Peak",
-        FilterKind::LowShelf => "Low shelf",
-        FilterKind::HighShelf => "High shelf",
-        FilterKind::LowPass => "Low pass",
-        FilterKind::HighPass => "High pass",
-        FilterKind::Notch => "Notch",
-        FilterKind::BandPass => "Band pass",
-    };
-    format!(
-        "{kind}  {:.0} Hz  {}  Q {:.2}{}",
-        band.frequency_hz,
-        signed(band.gain_db, "dB"),
-        band.q,
-        if band.enabled { "" } else { "  (off)" }
-    )
-}
-
-/// The Equalizer pane: profiles, the ten bands and the stereo tools.
-pub(crate) fn equalizer(kit: &Kit<'_>, config: &Config, cx: &mut App) -> AnyElement {
+/// The Equalizer pane: profiles, the band editor and the stereo tools.
+pub(crate) fn equalizer(
+    kit: &Kit<'_>,
+    config: &Config,
+    editor: &Entity<EqEditor>,
+    cx: &mut App,
+) -> AnyElement {
     let dsp = &config.dsp;
-    let palette = kit.palette;
     let enabled = kit.toggle("eq-enabled", dsp.eq_enabled, |config| {
         config.dsp.eq_enabled = !config.dsp.eq_enabled;
     });
@@ -395,78 +411,15 @@ pub(crate) fn equalizer(kit: &Kit<'_>, config: &Config, cx: &mut App) -> AnyElem
         .profile(&dsp.active_profile)
         .cloned()
         .unwrap_or_default();
-    let builtin = EqProfile::presets()
-        .iter()
-        .any(|preset| preset.name == active.name);
-    let delete_store = kit.store.clone();
-    let delete_name = active.name.clone();
-    let delete = kit.button(
-        "eq-delete",
-        "Delete profile",
-        Some(Icon::Trash),
-        !builtin,
-        move |_, cx| {
-            let name = delete_name.clone();
-            delete_store.update(cx, |store, cx| {
-                store.change_settings(
-                    |config| {
-                        config.dsp.remove_profile(&name);
-                    },
-                    cx,
-                );
-            });
-        },
-    );
-    let flat_store = kit.store.clone();
-    let flat = kit.button("eq-flat", "Reset to flat", None, true, move |_, cx| {
-        flat_store.update(cx, |store, cx| {
-            store.change_settings(
-                |config| {
-                    edit_profile(config, |profile| {
-                        profile.mode = EqMode::Graphic;
-                        profile.graphic = [0.0; 10];
-                        profile.preamp_db = 0.0;
-                    });
-                },
-                cx,
-            );
-        });
+    let actions = profile_actions(kit, &active);
+    let prevent = kit.toggle("eq-prevent-clipping", dsp.eq_prevent_clipping, |config| {
+        config.dsp.eq_prevent_clipping = !config.dsp.eq_prevent_clipping;
     });
-    let preamp = kit.stepper(
-        "eq-preamp",
-        signed(active.preamp_db, "dB"),
-        |config, direction| {
-            edit_profile(config, |profile| {
-                profile.preamp_db =
-                    (profile.preamp_db + direction).clamp(-BAND_LIMIT_DB, BAND_LIMIT_DB);
-            });
-        },
-    );
-    let curve = match active.mode {
-        EqMode::Graphic => div()
-            .flex()
-            .gap(px(4.0))
-            .py(px(16.0))
-            .border_b_1()
-            .border_color(palette.line)
-            .children(
-                active
-                    .graphic
-                    .iter()
-                    .enumerate()
-                    .map(|(index, gain)| band_column(kit, index, *gain)),
-            )
-            .into_any_element(),
-        EqMode::Parametric => div()
-            .flex()
-            .flex_col()
-            .gap(px(6.0))
-            .py(px(12.0))
-            .border_b_1()
-            .border_color(palette.line)
-            .text_color(palette.fg2)
-            .children(active.parametric.iter().map(filter_line))
-            .into_any_element(),
+    let clipping = tuning::clipping_db(&active);
+    let prevent_hint = if clipping < 0.05 {
+        "Lowers the level as far as boosted bands need. This profile needs no lowering.".to_owned()
+    } else {
+        format!("Lowers the level as far as boosted bands need, {clipping:.1} dB for this profile.")
     };
     let crossfeed = kit.toggle("crossfeed-enabled", dsp.crossfeed.enabled, |config| {
         config.dsp.crossfeed.enabled = !config.dsp.crossfeed.enabled;
@@ -513,12 +466,12 @@ pub(crate) fn equalizer(kit: &Kit<'_>, config: &Config, cx: &mut App) -> AnyElem
             kit.row("Equalizer", None, enabled),
             kit.row(
                 "Profile",
-                Some("Changing a band of a preset continues in a profile named Custom. Import reads AutoEQ and Equalizer APO files."),
+                Some("Changing a preset continues in a profile named Custom. Import reads AutoEQ and Equalizer APO files."),
                 kit.cluster(vec![profile_menu, import]),
             ),
-            curve,
-            kit.row("Preamp", Some("Lower it when boosted bands distort."), preamp),
-            kit.row("Profile actions", None, kit.cluster(vec![flat, delete])),
+            kit.row("Profile actions", None, actions),
+            editor.clone().into_any_element(),
+            kit.row("Prevent clipping", Some(&prevent_hint), prevent),
             kit.group("Stereo and level"),
             kit.row(
                 "Headphone crossfeed",

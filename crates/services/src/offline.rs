@@ -881,7 +881,11 @@ impl OfflineCache {
             Purpose::Rolling => (DownloadKind::Original, None),
         };
         let extension = extension
-            .or_else(|| Some(track.extension()).filter(|e| !e.is_empty() && e.len() <= 5))
+            .or_else(|| Some(track.extension()))
+            .map(|e| e.trim().to_ascii_lowercase())
+            .filter(|e| {
+                !e.is_empty() && e.len() <= 8 && e.bytes().all(|b| b.is_ascii_alphanumeric())
+            })
             .unwrap_or_else(|| "audio".to_owned());
         let folder = match job.purpose {
             Purpose::Pin(_) => self.pinned_dir(),

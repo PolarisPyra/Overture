@@ -202,7 +202,7 @@ impl Render for Player {
         let art_gap = if fit == Fit::Full { ART_GAP } else { 10.0 };
         let title_text = if tight { 13.5 } else { TITLE_TEXT };
         let artist_text = if tight { 11.5 } else { ARTIST_TEXT };
-        let radii = gpui::component::window_corner_radii(window, cx);
+        let radii = crate::kit::window_corner_radii(window, cx);
         let light = glass::is_light(&palette);
         // The jacket sits in a shallow well, so it shrinks by the well's rim.
         let art_rim = if art < 44.0 { 2.5 } else { ART_RIM };

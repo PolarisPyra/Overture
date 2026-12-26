@@ -11,10 +11,6 @@ use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, FocusHandle, FontWeight,
     InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions, Render,
     SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window,
-    component::{
-        input::{InputEvent, InputState},
-        menu::PopupMenuItem,
-    },
     div, px, relative,
 };
 use overture_library::{
@@ -27,6 +23,10 @@ use crate::{
     components::{
         controls::{select_dropdown, switch},
         dialog::{self, Tone, button, card, close, escape_closes, field},
+    },
+    kit::{
+        input::{InputEvent, InputState},
+        menu::PopupMenuItem,
     },
     store::{ConvertProgress, Store, conversion_summary, convert_options},
     theme::{Palette, palette},

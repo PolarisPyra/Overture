@@ -42,7 +42,7 @@ pub(crate) fn tile(
         .flex()
         .items_center()
         .justify_center()
-        .text_size(px(edge * 0.4))
+        .text_size(px((edge * 0.4).round()))
         .font_weight(gpui::FontWeight::MEDIUM)
         .text_color(p.fg2)
         .child(
@@ -88,7 +88,11 @@ pub fn cover_with(
             .flex()
             .items_center()
             .justify_center()
-            .child(icon(placeholder, (edge * 0.34).max(14.0), palette.fg3))
+            .child(icon(
+                placeholder,
+                ((edge * 0.34).clamp(14.0, 48.0) / 4.0).round() * 4.0,
+                palette.fg3,
+            ))
             .into_any_element(),
     }
 }
@@ -128,7 +132,11 @@ pub fn cover_quadrant(
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(icon(Icon::Album, (edge * 0.34).max(14.0), palette.fg3)),
+                .child(icon(
+                    Icon::Album,
+                    ((edge * 0.34).clamp(14.0, 48.0) / 4.0).round() * 4.0,
+                    palette.fg3,
+                )),
         )
         .into_any_element(),
     }
@@ -237,7 +245,7 @@ pub fn card(card: Card, palette: &Palette) -> Stateful<Div> {
     let fab = on_play.map(|on_play| {
         let accent_hover = palette.accent.alpha(0.85);
         let fab_size = (edge * 0.25).clamp(26.0, 38.0).round();
-        let fab_icon = (fab_size * (ICON / ACTION)).round();
+        let fab_icon = ((fab_size * (ICON / ACTION)) / 2.0).round() * 2.0;
         let fab_inset = (edge * 0.06).clamp(5.0, FAB_INSET).round();
         div()
             .id("play")

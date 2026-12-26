@@ -4,6 +4,7 @@ use crate::{
     assets::icon,
     components::artwork::{cover_with, tile},
     covers::{Quality, album_cover, track_cover},
+    kit::menu::ContextMenuExt as _,
     theme::color,
     tokens::{
         ICON_SMALL, PAGE_X, RADIUS_CARD, RADIUS_ROW, RADIUS_THUMB, TEXT, TEXT_CAPTION, TEXT_SMALL,
@@ -11,8 +12,8 @@ use crate::{
 };
 use gpui::StyledImage as _;
 use gpui::{
-    Div, FontWeight, InteractiveElement as _, ObjectFit, SharedString,
-    component::menu::ContextMenuExt as _, img, prelude::FluentBuilder as _,
+    Div, FontWeight, InteractiveElement as _, ObjectFit, SharedString, img,
+    prelude::FluentBuilder as _,
 };
 
 pub(super) fn center(banner: Div, body: AnyElement, _p: Palette) -> AnyElement {

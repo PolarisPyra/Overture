@@ -4,26 +4,19 @@
 
 use gpui::{
     AnyElement, App, Context, Div, ElementId, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _,
-    Window,
-    component::{
-        button::{Button, ButtonVariants as _},
-        menu::{DropdownMenu as _, PopupMenu},
-    },
-    div,
-    prelude::FluentBuilder as _,
-    px,
+    ParentElement as _, Role, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _,
+    Window, div, prelude::FluentBuilder as _, px,
 };
 
 use crate::{
     assets::{Icon, bold_icon, icon},
     components::glass,
+    kit::menu::{DropdownMenu as _, PopupMenu},
     theme::Palette,
     tokens::{
         ACTION, ACTION_PRIMARY, ICON, ICON_BUTTON, ICON_SMALL, PILL, RADIUS, TEXT_CAPTION, TEXT_H1,
         TEXT_H2, TEXT_SMALL,
     },
-    views::page::surface_button_variant,
 };
 
 /// Weight of row titles and navigation links.
@@ -269,12 +262,21 @@ pub fn select_dropdown(
     label: impl Into<SharedString>,
     pad_x: f32,
     palette: &Palette,
-    cx: &mut App,
+    _cx: &mut App,
     build: impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static,
 ) -> AnyElement {
-    Button::new(id)
-        .custom(surface_button_variant(palette, cx))
+    let hover_bg = palette.bg4;
+    div()
+        .id(id)
+        .role(Role::Button)
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .justify_center()
         .bg(palette.bg3)
+        .text_color(palette.fg)
+        .hover(move |style| style.bg(hover_bg))
+        .active(move |style| style.bg(hover_bg))
         .border_1()
         .border_color(palette.line)
         .h(px(36.0))

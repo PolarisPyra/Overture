@@ -93,7 +93,7 @@ pub fn parse_m3u(text: &str) -> Vec<PlaylistEntry> {
                 .parse::<f64>()
                 .ok()
                 .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
-                .map(Duration::from_secs_f64);
+                .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok());
             let label = label.trim();
             let (artist, title) = match label.split_once(" - ") {
                 Some((artist, title)) => (Some(artist.trim().to_owned()), title.trim().to_owned()),
@@ -140,7 +140,7 @@ pub fn parse_pls(text: &str) -> Vec<PlaylistEntry> {
                     .parse::<f64>()
                     .ok()
                     .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
-                    .map(Duration::from_secs_f64);
+                    .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok());
             }
             _ => {}
         }

@@ -6,15 +6,9 @@ use std::{cell::Cell, rc::Rc, sync::Arc};
 
 use gpui::{
     Context, Entity, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
-    PathPromptOptions, Render, ScrollStrategy, SharedString, StatefulInteractiveElement as _,
-    Styled as _, UniformListScrollHandle, Window,
-    component::{
-        button::{Button, ButtonVariants as _},
-        menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
-    },
-    div,
-    prelude::FluentBuilder as _,
-    px, uniform_list,
+    PathPromptOptions, Render, Role, ScrollStrategy, SharedString,
+    StatefulInteractiveElement as _, Styled as _, UniformListScrollHandle, Window, div,
+    prelude::FluentBuilder as _, px, uniform_list,
 };
 use overture_system::Theme;
 
@@ -25,12 +19,13 @@ use crate::{
         song_table::{self, SongRows},
         ticks::tick_slider,
     },
+    kit::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
     nav::{Route, Router},
     store::Store,
     theme::palette,
     tokens::PAGE_BOTTOM,
     views::{
-        page::{header, list_scroll_area, page_frame, play_actions, surface_button_variant},
+        page::{header, list_scroll_area, page_frame, play_actions},
         settings,
     },
 };
@@ -235,12 +230,20 @@ pub(crate) fn select(
     label: impl Into<SharedString>,
     width: f32,
     palette: &crate::theme::Palette,
-    cx: &mut gpui::App,
+    _cx: &mut gpui::App,
     build: impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static,
 ) -> gpui::AnyElement {
-    Button::new(id)
-        .custom(surface_button_variant(palette, cx))
+    let hover_bg = palette.bg4;
+    div()
+        .id(id)
+        .role(Role::Button)
+        .cursor_pointer()
+        .flex()
+        .items_center()
         .bg(palette.bg3)
+        .text_color(palette.fg)
+        .hover(move |style| style.bg(hover_bg))
+        .active(move |style| style.bg(hover_bg))
         .h(px(CONTROL_HEIGHT))
         .w(px(width + SELECT_GROWTH))
         .px(px(16.0))
@@ -652,10 +655,24 @@ impl LibraryPage {
                 cx,
             );
             let reset_store = store.clone();
-            let reset = Button::new("reset-sizing")
-                .label("Reset to defaults")
+            let reset = div()
+                .id("reset-sizing")
+                .role(Role::Button)
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_center()
                 .h(px(CONTROL_HEIGHT))
                 .px(px(BUTTON_PAD_X))
+                .rounded(px(8.0))
+                .bg(palette.bg3)
+                .text_color(palette.fg)
+                .border_1()
+                .border_color(palette.line)
+                .hover(move |style| style.bg(palette.bg4))
+                .active(move |style| style.bg(palette.bg4))
+                .text_size(crate::layout::font(crate::tokens::TEXT))
+                .child("Reset to defaults")
                 .on_click(move |_, _, cx| {
                     reset_store.update(cx, |s, cx| {
                         s.change_sizing(

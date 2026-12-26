@@ -4,7 +4,7 @@
 
 use std::{cmp::Reverse, rc::Rc, sync::Arc, time::Instant};
 
-use gpui::component::menu::ContextMenuExt as _;
+use crate::kit::menu::ContextMenuExt as _;
 use gpui::{
     AnyElement, App, Context, Entity, InteractiveElement as _, IntoElement, ListAlignment,
     ListOffset, ListState, MouseButton, MouseDownEvent, ParentElement as _, Pixels, Point, Render,
@@ -788,7 +788,10 @@ impl AlbumsView {
 
     fn sync_rows(&mut self, grid: Grid, count: usize) {
         let rows = grid.rows(count);
-        if self.grid != Some(grid) || self.list.item_count() != rows {
+        let columns_changed = self
+            .grid
+            .is_none_or(|previous| previous.columns != grid.columns);
+        if columns_changed || self.list.item_count() != rows {
             let mut top = self.list.logical_scroll_top();
             if let Some(previous) = self.grid {
                 top.item_ix = top.item_ix * previous.columns / grid.columns;
@@ -796,8 +799,8 @@ impl AlbumsView {
             self.list
                 .reset_with_uniform_height(rows, px(grid.row_height()));
             self.list.scroll_to(top);
-            self.grid = Some(grid);
         }
+        self.grid = Some(grid);
     }
 
     /// Opens the album of a song picked in the search field at its disc,

@@ -11,13 +11,12 @@ use std::rc::Rc;
 use gpui::{
     AnyElement, AnyView, App, AppContext as _, Context, Div, ElementId, Entity, FocusHandle,
     FontWeight, Global, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _,
-    Render, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Window,
-    component::input::{Input, InputEvent, InputState},
-    div, px,
+    Render, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 
 use crate::{
     components::controls::{WEIGHT_HEADING, h2},
+    kit::input::{Input, InputEvent, InputState},
     theme::{Palette, palette},
     tokens::{RADIUS, RADIUS_CARD, TEXT, TEXT_SMALL},
 };

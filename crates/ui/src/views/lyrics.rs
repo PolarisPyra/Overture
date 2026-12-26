@@ -713,7 +713,7 @@ impl Render for LyricsView {
         let panel_h = f32::from(panel_size.height);
         let wide_expanded = expanded && panel_w > 680.0;
         let scale = f32::from(window.rem_size()) / crate::tokens::TEXT;
-        let text_px = settings.font_size() * if wide_expanded { 1.45 } else { 1.25 } * scale;
+        let text_px = (settings.font_size() * if wide_expanded { 1.45 } else { 1.25 } * scale).round();
         let smooth_pos = self
             .position
             .sample(live.position, live.duration, live.playing, now);

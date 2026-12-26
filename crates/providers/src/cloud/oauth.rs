@@ -197,13 +197,14 @@ impl AuthorizationRequest {
         let code = check_callback(&params, &self.state)?;
         // pCloud answers on the API host of the account's data region (US or EU), which the
         // redirect names; endpoints mark that with a `{hostname}` placeholder.
+        let validated_host = params
+            .get("hostname")
+            .filter(|host| is_valid_pcloud_host(host))
+            .cloned();
         let token_url = if self.endpoints.token_url.contains("{hostname}") {
-            let host = params
-                .get("hostname")
-                .filter(|host| host.ends_with(".pcloud.com"))
-                .ok_or_else(|| {
-                    ProviderError::protocol("authorization response without a valid hostname")
-                })?;
+            let host = validated_host.as_deref().ok_or_else(|| {
+                ProviderError::protocol("authorization response without a valid hostname")
+            })?;
             self.endpoints.token_url.replace("{hostname}", host)
         } else {
             self.endpoints.token_url.clone()
@@ -218,10 +219,25 @@ impl AuthorizationRequest {
         )?;
         // pCloud reports the account's API host in the redirect.
         if tokens.api_host.is_none() {
-            tokens.api_host = params.get("hostname").cloned();
+            tokens.api_host = validated_host;
         }
         Ok(tokens)
     }
+}
+
+/// Validates that `host` is a strict single-label `*.pcloud.com` API hostname
+/// (e.g. `api.pcloud.com` or `eapi.pcloud.com`), rejecting URL authority/path tricks.
+pub(crate) fn is_valid_pcloud_host(host: &str) -> bool {
+    let Some(label) = host.strip_suffix(".pcloud.com") else {
+        return false;
+    };
+    !label.is_empty()
+        && label.len() <= 63
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 /// Validates the redirect parameters and returns the authorization code.
@@ -346,7 +362,7 @@ pub(crate) fn parse_token_response(body: &Value) -> Result<OAuthTokens> {
         refresh_token: s(body, "refresh_token").map(Secret::new),
         expires_at: u(body, "expires_in")
             .map(|secs| now_unix() + i64::try_from(secs).unwrap_or(i64::MAX / 2)),
-        api_host: s(body, "hostname"),
+        api_host: s(body, "hostname").filter(|host| is_valid_pcloud_host(host)),
     })
 }
 
@@ -448,6 +464,18 @@ mod tests {
         assert!(tokens.expires_soon(7200));
         let debug = format!("{tokens:?}");
         assert!(!debug.contains("AT\"") && !debug.contains("RT"));
+    }
+
+    #[test]
+    fn validates_pcloud_hosts_strictly() {
+        assert!(is_valid_pcloud_host("api.pcloud.com"));
+        assert!(is_valid_pcloud_host("eapi.pcloud.com"));
+        assert!(!is_valid_pcloud_host("evil.com@.pcloud.com"));
+        assert!(!is_valid_pcloud_host("evil.com/x?.pcloud.com"));
+        assert!(!is_valid_pcloud_host("evil.com#.pcloud.com"));
+        assert!(!is_valid_pcloud_host("a.b.pcloud.com"));
+        assert!(!is_valid_pcloud_host(".pcloud.com"));
+        assert!(!is_valid_pcloud_host("pcloud.com"));
     }
 
     #[test]

@@ -10,15 +10,21 @@ use gpui::Window;
 /// Narrowest the content area is assumed to be.
 const MIN_CONTENT: f32 = 320.0;
 
-/// The GPUI frame reserves a shadow and a one-pixel border on untiled edges.
+/// The GPUI frame reserves a shadow and, on Linux CSD, a one-pixel border on untiled edges.
 pub(crate) fn viewport(window: &Window) -> gpui::Size<gpui::Pixels> {
     let mut size = window.viewport_size();
     if let gpui::Decorations::Client { tiling } = window.window_decorations() {
-        let pad = gpui::component::window_paddings(window);
-        size.width -=
-            pad.left + pad.right + gpui::px(f32::from(!tiling.left) + f32::from(!tiling.right));
-        size.height -=
-            pad.top + pad.bottom + gpui::px(f32::from(!tiling.top) + f32::from(!tiling.bottom));
+        let pad = crate::kit::window_paddings(window);
+        let (border_x, border_y) = if cfg!(target_os = "linux") {
+            (
+                gpui::px(f32::from(!tiling.left) + f32::from(!tiling.right)),
+                gpui::px(f32::from(!tiling.top) + f32::from(!tiling.bottom)),
+            )
+        } else {
+            (gpui::px(0.0), gpui::px(0.0))
+        };
+        size.width -= pad.left + pad.right + border_x;
+        size.height -= pad.top + pad.bottom + border_y;
     }
     size
 }
@@ -76,8 +82,9 @@ impl LayoutMetrics {
                 2 => 1.12,
                 _ => 1.,
             };
-        let text =
-            ((13. + (scale - 1.) * 8.) * f32::from(config.text_scale) / 100.).clamp(12., 21.);
+        let text = ((13. + (scale - 1.) * 8.) * f32::from(config.text_scale) / 100.)
+            .clamp(12., 21.)
+            .round();
         // Tall enough for a readable disc without taking over small screens
         // (720p through 4K), while honoring manual scaling settings.
         let base_player = (114. * spacing).max(text * 3.0 + 66.);
@@ -94,7 +101,8 @@ impl LayoutMetrics {
             // Two rows: the controls, and the seek bar with its times under them.
             player: base_player.min(player_cap).max(96.).round(),
             row: (46. * spacing).max(text * 3.3).round(),
-            cover: (132. * spacing).clamp(104., 172.),
+            // Step cover sizing by 4 px so resize drags do not churn card and icon caches.
+            cover: ((132. * spacing).clamp(104., 172.) / 4.0).round() * 4.0,
         }
     }
 
@@ -273,5 +281,15 @@ mod tests {
         assert!(qhd.cover < uhd.cover);
         assert!(uhd.cover <= 176., "4K cover stayed compact: {}", uhd.cover);
         assert_eq!(playlist_sidebar_for(2560.), crate::tokens::SIDE);
+    }
+
+    #[test]
+    fn text_and_cover_quantize_across_resize_drag() {
+        let config = Config::default();
+        for w in (800..=3840).step_by(17) {
+            let m = LayoutMetrics::new(w as f32, (w as f32 * 9. / 16.).round(), &config);
+            assert_eq!(m.text, m.text.round(), "fractional text at width {w}");
+            assert_eq!(m.cover % 4.0, 0.0, "unquantized cover at width {w}");
+        }
     }
 }

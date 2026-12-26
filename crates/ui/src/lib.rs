@@ -6,6 +6,7 @@ pub mod beat;
 pub mod components;
 pub mod covers;
 pub mod gpu;
+pub mod kit;
 pub mod layout;
 pub mod nav;
 pub mod shortcuts;

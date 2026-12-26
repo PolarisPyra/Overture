@@ -5,12 +5,7 @@
 use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, FocusHandle, FontWeight,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window,
-    component::{
-        input::{Input, InputEvent, InputState},
-        menu::PopupMenuItem,
-    },
-    div, px,
+    StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 use overture_library::{
     StoredSmartPlaylist,
@@ -26,6 +21,10 @@ use crate::{
         controls::{h2, select_dropdown},
         dialog::{self, Tone},
         tracklist::songs,
+    },
+    kit::{
+        input::{Input, InputEvent, InputState},
+        menu::PopupMenuItem,
     },
     nav::{Route, Router},
     store::Store,

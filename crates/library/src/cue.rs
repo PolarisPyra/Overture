@@ -122,10 +122,9 @@ fn position(text: &str) -> Option<Duration> {
     if parts.next().is_some() || seconds >= 60 || frames >= FRAMES_PER_SECOND {
         return None;
     }
-    Some(
-        Duration::from_secs(minutes * 60 + seconds)
-            + Duration::from_millis(frames * 1000 / FRAMES_PER_SECOND),
-    )
+    let total_secs = minutes.checked_mul(60)?.checked_add(seconds)?;
+    Duration::from_secs(total_secs)
+        .checked_add(Duration::from_millis(frames * 1000 / FRAMES_PER_SECOND))
 }
 
 /// Parses CUE sheet text. Unknown commands are ignored.
@@ -218,14 +217,22 @@ pub fn parse(text: &str) -> CueSheet {
 #[must_use]
 pub fn resolve(sheet_path: &Path, name: &str) -> Option<PathBuf> {
     let folder = sheet_path.parent()?;
-    let named = folder.join(name.replace('\\', "/"));
+    let normalized = name.replace('\\', "/");
+    if normalized.is_empty() || normalized.contains(':') {
+        return None;
+    }
+    let rel = Path::new(&normalized);
+    if !rel
+        .components()
+        .all(|component| matches!(component, std::path::Component::Normal(_)))
+    {
+        return None;
+    }
+    let named = folder.join(rel);
     if named.is_file() {
         return Some(named);
     }
-    let stem = Path::new(name)
-        .file_stem()?
-        .to_string_lossy()
-        .to_lowercase();
+    let stem = rel.file_stem()?.to_string_lossy().to_lowercase();
     fs::read_dir(folder)
         .ok()?
         .flatten()
@@ -410,6 +417,16 @@ FILE "side b.flac" WAVE
         assert_eq!(position("01:60:00"), None);
         assert_eq!(position("01:00:75"), None);
         assert_eq!(position("x"), None);
+        assert_eq!(position("9999999999999999999:00:00"), None);
         assert_eq!(position("10:00:00"), Some(Duration::from_secs(600)));
+    }
+
+    #[test]
+    fn resolve_rejects_traversal_and_absolute_paths() {
+        let sheet = Path::new("/tmp/album/disc.cue");
+        assert_eq!(resolve(sheet, "/etc/passwd"), None);
+        assert_eq!(resolve(sheet, "../secret.flac"), None);
+        assert_eq!(resolve(sheet, "..\\secret.flac"), None);
+        assert_eq!(resolve(sheet, "C:\\music\\a.flac"), None);
     }
 }

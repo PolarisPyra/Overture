@@ -13,10 +13,12 @@ mod updates;
 
 use gpui::{
     AnyElement, App, ElementId, Entity, FontWeight, InteractiveElement as _, IntoElement as _,
-    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
-    component::menu::PopupMenuItem, div, prelude::FluentBuilder as _, px,
+    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
+    prelude::FluentBuilder as _, px,
 };
 use overture_system::Config;
+
+use crate::kit::menu::PopupMenuItem;
 
 pub(crate) use self::{
     app::{appearance_rows, shortcuts, styles, window},

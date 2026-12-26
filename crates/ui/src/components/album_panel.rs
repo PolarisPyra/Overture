@@ -11,7 +11,7 @@ use std::{
     sync::{Arc, LazyLock},
 };
 
-use gpui::component::menu::{ContextMenuExt as _, PopupMenu};
+use crate::kit::menu::{ContextMenuExt as _, PopupMenu};
 use gpui::{
     AnyElement, App, Entity, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
     ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
@@ -36,7 +36,7 @@ use crate::{
 
 /// Keeps duration digits the same width, so adjacent times share a clean edge.
 static TABULAR_NUMBERS: LazyLock<gpui::FontFeatures> =
-    LazyLock::new(|| gpui::FontFeatures(Arc::new(vec![("tnum".to_owned(), 1)])));
+    LazyLock::new(|| gpui::FontFeatures::new([(gpui::FontFeatureTag::expect_valid(*b"tnum"), 1)]));
 
 /// Height of a numbered row in the track list.
 pub const ROW: f32 = 26.0;

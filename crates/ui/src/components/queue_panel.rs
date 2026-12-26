@@ -8,7 +8,7 @@
 
 use std::{rc::Rc, sync::Arc};
 
-use gpui::component::{
+use crate::kit::{
     menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem},
     scroll::{Scrollbar, ScrollbarMode},
 };

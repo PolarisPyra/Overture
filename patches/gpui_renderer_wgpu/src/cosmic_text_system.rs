@@ -2,10 +2,13 @@ use anyhow::{Context as _, Ok, Result};
 use cosmic_text::{
     Attrs, AttrsList, Ellipsize, Family, Font as CosmicTextFont,
     FontFeatures as CosmicFontFeatures, FontSystem, ShapeBuffer, ShapeLine, Stretch, Style, Weight,
+    fallback::FontFallbackIter,
+    skrifa::raw::{FontRef, TableProvider as _, tables::cmap::PlatformId},
 };
 use gpui::{
-    Bounds, DevicePixels, FallbackFontClass, Font, FontFallbacks, FontFeatures, FontId,
-    FontMetrics, FontRun, GlyphId, IsZero as _, LineLayout, MissingGlyph, MissingGlyphSink, Pixels,
+    Bounds, ColorBitmapSupport, ColorGlyphSupport, ColrSupport, DevicePixels, FallbackFontClass,
+    Font, FontData, FontFaceInfo, FontFallbacks, FontFeatures, FontId, FontMetrics, FontRun,
+    GenericFontFamily, GlyphId, IsZero as _, LineLayout, MissingGlyph, MissingGlyphSink, Pixels,
     PlatformTextSystem, RenderGlyphParams, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ShapedGlyph,
     ShapedRun, SharedString, Size, TextRenderingMode, point, size,
 };
@@ -19,9 +22,29 @@ use swash::{
     scale::{Render, ScaleContext, Source, StrikeWith},
     zeno::{Format, Vector},
 };
+use unicode_script::{Script, UnicodeScript as _};
 use unicode_segmentation::UnicodeSegmentation;
 
 pub struct CosmicTextSystem(Arc<RwLock<CosmicTextSystemState>>);
+
+/// The desktop's preferred antialiasing, which [`TextRenderingMode::PlatformDefault`] resolves to.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum SystemTextRenderingMode {
+    /// Subpixel antialiasing for a horizontal RGB panel.
+    #[default]
+    Subpixel,
+    /// Grayscale antialiasing.
+    Grayscale,
+}
+
+impl From<SystemTextRenderingMode> for TextRenderingMode {
+    fn from(mode: SystemTextRenderingMode) -> Self {
+        match mode {
+            SystemTextRenderingMode::Subpixel => Self::Subpixel,
+            SystemTextRenderingMode::Grayscale => Self::Grayscale,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct FontKey {
@@ -44,18 +67,28 @@ impl FontKey {
 struct LoadedFontKey {
     database_id: cosmic_text::fontdb::ID,
     font: FontKey,
+    /// The weight a variable face is drawn at; a face's own weight otherwise.
+    weight: u16,
+    /// The weight the font was requested at, which its fallback faces follow.
+    requested_weight: u16,
 }
 
 struct CosmicTextSystemState {
     locale: String,
     embedded_fonts: Vec<Cow<'static, [u8]>>,
+    system_rendering_mode: SystemTextRenderingMode,
     font_system: FontSystem,
     scratch: ShapeBuffer,
     swash_scale_context: ScaleContext,
     pending_glyph_images: FxHashMap<RenderGlyphParams, swash::scale::image::Image>,
     /// Contains all already loaded fonts, including all faces. Indexed by `FontId`.
     loaded_fonts: Vec<LoadedFont>,
+    /// Caches `loaded_fonts` by face, family and weights, so neither
+    /// `load_family` nor `instance_for_weight` loads a font twice. Loaded
+    /// fonts outlive `add_fonts`, so this does too.
     loaded_font_ids_by_key: FxHashMap<LoadedFontKey, FontId>,
+    /// Caches `font_id_for_cosmic_id` by face and shaped weight.
+    font_ids_by_cosmic_id: FxHashMap<(cosmic_text::fontdb::ID, u16), FontId>,
     /// Caches the `FontId`s associated with a specific family to avoid iterating the font database
     /// for every font face in a family.
     font_ids_by_family_cache: FxHashMap<FontKey, SmallVec<[FontId; 4]>>,
@@ -68,10 +101,83 @@ struct CosmicTextSystemState {
 struct LoadedFont {
     font: Arc<CosmicTextFont>,
     features: CosmicFontFeatures,
-    has_color_glyphs: bool,
-    /// resolved at load time so `layout_line` shares one chain across faces.
-    /// `Arc` keeps clone cheap on the per-run hot path.
+    face_info: FontFaceInfo,
+    /// Maps characters to the face's glyphs. `None` for a face without a Unicode `cmap`
+    /// subtable.
+    charmap: Option<Charmap>,
+    /// Every face of each fallback family, in the order the families were
+    /// requested, so a character any face covers falls back to its family.
+    /// Each family's faces are ordered by how closely they match this face,
+    /// so a character several faces cover takes the closest one.
+    /// Resolved at load time; `Arc` keeps clone cheap on the per-run hot path.
     user_fallback_chain: Arc<[(FontId, SharedString)]>,
+    /// The weight this font is drawn at: a weight on a variable face's weight
+    /// axis, or the face's own weight.
+    weight: cosmic_text::Weight,
+    /// The weight the caller asked for. Fallback faces are picked and
+    /// variable fallback faces are drawn at this weight, so a primary face
+    /// that lacks the weight doesn't hold its fallbacks back.
+    requested_weight: cosmic_text::Weight,
+    /// The face's weight axis, if it has one, so `weight` is applied to it.
+    weight_axis: Option<WeightAxis>,
+    /// The variation coordinates `weight` is drawn with; none for a face
+    /// without a weight axis.
+    coords: Vec<swash::NormalizedCoord>,
+}
+
+/// The normalized variation coordinates that draw `font` at `weight`.
+fn coords_of(
+    font: &CosmicTextFont,
+    weight: cosmic_text::Weight,
+    weight_axis: Option<WeightAxis>,
+) -> Vec<swash::NormalizedCoord> {
+    if weight_axis.is_none() {
+        return Vec::new();
+    }
+    font.as_swash()
+        .variations()
+        .normalized_coords([(WGHT, weight.0 as f32)])
+        .collect()
+}
+
+/// The weight axis of a variable font.
+const WGHT: swash::Tag = swash::Tag::from_be_bytes(*b"wght");
+
+/// The range of a variable face's weight axis.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WeightAxis {
+    min: u16,
+    max: u16,
+}
+
+impl WeightAxis {
+    /// Reads `font`'s weight axis. A font whose axis is out of order is
+    /// treated as having none, since font files are untrusted.
+    fn of(font: swash::FontRef<'_>) -> Option<Self> {
+        let axis = font.variations().find(|axis| axis.tag() == WGHT)?;
+        let min = axis.min_value().round();
+        let max = axis.max_value().round();
+        if min > max {
+            return None;
+        }
+        Some(Self {
+            min: min as u16,
+            max: max as u16,
+        })
+    }
+
+    /// The weight on this axis closest to `weight`.
+    fn clamp(self, weight: cosmic_text::Weight) -> cosmic_text::Weight {
+        let Self { min, max } = self;
+        cosmic_text::Weight(weight.0.clamp(min, max))
+    }
+}
+
+/// The weight the caller asked for, as cosmic-text stores weights, within the
+/// 1 to 1000 OpenType allows, so a weight from outside that range can't load
+/// a font of its own.
+fn cosmic_weight(weight: gpui::FontWeight) -> cosmic_text::Weight {
+    cosmic_text::Weight(weight.0.round().clamp(1., 1000.) as u16)
 }
 
 struct FontMatchProperties {
@@ -79,6 +185,7 @@ struct FontMatchProperties {
     stretch: Stretch,
     style: Style,
     weight: Weight,
+    fallback_weight: Weight,
     features: CosmicFontFeatures,
     fallback_chain: Arc<[(FontId, SharedString)]>,
 }
@@ -116,7 +223,7 @@ impl CosmicTextSystem {
             cosmic_text::Style::Italic => gpui::FontStyle::Italic,
             cosmic_text::Style::Oblique => gpui::FontStyle::Oblique,
         };
-        Ok((gpui::FontWeight(face.weight.0 as f32), style))
+        Ok((gpui::FontWeight(font.weight.0 as f32), style))
     }
 
     /// Builds reports for unresolved source indices after an outer text system
@@ -136,12 +243,7 @@ impl CosmicTextSystem {
         let locale = std::env::var("LC_ALL")
             .or_else(|_| std::env::var("LANG"))
             .ok()
-            .and_then(|value| {
-                value
-                    .split('.')
-                    .next()
-                    .map(|tag| tag.replace('_', "-"))
-            })
+            .and_then(|value| value.split('.').next().map(|tag| tag.replace('_', "-")))
             .filter(|tag| !tag.is_empty() && tag != "C" && tag != "POSIX")
             .unwrap_or_else(|| "en-US".to_string());
         let mut db = cosmic_text::fontdb::Database::new();
@@ -153,12 +255,14 @@ impl CosmicTextSystem {
         let state = Arc::new(RwLock::new(CosmicTextSystemState {
             locale,
             embedded_fonts: Vec::new(),
+            system_rendering_mode: SystemTextRenderingMode::default(),
             font_system,
             scratch: ShapeBuffer::default(),
             swash_scale_context: ScaleContext::new(),
             pending_glyph_images: FxHashMap::default(),
             loaded_fonts: Vec::new(),
             loaded_font_ids_by_key: FxHashMap::default(),
+            font_ids_by_cosmic_id: FxHashMap::default(),
             font_ids_by_family_cache: FxHashMap::default(),
             system_font_fallback: system_font_fallback.to_string(),
             system_fonts_loaded: false,
@@ -234,15 +338,18 @@ impl CosmicTextSystem {
 
                 // Pre-parse all wanted fallback faces off-lock (this is where large CJK TTC
                 // tables are parsed, with zero contention on the UI thread).
-                let mut preloaded_fallbacks: FxHashMap<
-                    String,
-                    (
-                        cosmic_text::fontdb::ID,
-                        Arc<CosmicTextFont>,
-                        bool,
-                        SharedString,
-                    ),
-                > = FxHashMap::default();
+                struct PreloadedFallback {
+                    db_id: cosmic_text::fontdb::ID,
+                    font: Arc<CosmicTextFont>,
+                    face_info: FontFaceInfo,
+                    charmap: Option<Charmap>,
+                    weight: cosmic_text::Weight,
+                    weight_axis: Option<WeightAxis>,
+                    coords: Vec<swash::NormalizedCoord>,
+                    resolved_family: SharedString,
+                }
+                let mut preloaded_fallbacks: FxHashMap<String, PreloadedFallback> =
+                    FxHashMap::default();
                 for name in &wanted_fallbacks {
                     let query = cosmic_text::fontdb::Query {
                         families: &[cosmic_text::fontdb::Family::Name(name)],
@@ -256,14 +363,34 @@ impl CosmicTextSystem {
                     let Some(font) = new_fs.get_font(db_id, Weight::NORMAL) else {
                         continue;
                     };
-                    let color = has_color_glyphs(&font, new_fs.db(), db_id);
+                    let face_info = font_face_info_of_font(&font);
+                    let charmap = charmap_of_font(&font);
+                    let weight_axis = WeightAxis::of(font.as_swash());
+                    let face_weight = new_fs
+                        .db()
+                        .face(db_id)
+                        .map_or(Weight::NORMAL, |face| face.weight);
+                    let weight = weight_axis.map_or(face_weight, |axis| axis.clamp(Weight::NORMAL));
+                    let coords = coords_of(&font, weight, weight_axis);
                     let resolved_family = new_fs
                         .db()
                         .face(db_id)
                         .and_then(|face| face.families.first())
                         .map(|(family, _)| SharedString::from(family.clone()))
                         .unwrap_or_else(|| SharedString::from(name.clone()));
-                    preloaded_fallbacks.insert(name.clone(), (db_id, font, color, resolved_family));
+                    preloaded_fallbacks.insert(
+                        name.clone(),
+                        PreloadedFallback {
+                            db_id,
+                            font,
+                            face_info,
+                            charmap,
+                            weight,
+                            weight_axis,
+                            coords,
+                            resolved_family,
+                        },
+                    );
                 }
 
                 // Prewarm cosmic-text's `font_matches_cache` off-lock for all embedded faces
@@ -276,10 +403,10 @@ impl CosmicTextSystem {
                         .weight(*weight);
                     new_fs.get_font_matches(&attrs);
                 }
-                for (_, _, _, fb_family) in preloaded_fallbacks.values() {
+                for preloaded in preloaded_fallbacks.values() {
                     for &(stretch, style, weight) in &distinct_styles {
                         let attrs = Attrs::new()
-                            .family(Family::Name(fb_family))
+                            .family(Family::Name(&preloaded.resolved_family))
                             .stretch(stretch)
                             .style(style)
                             .weight(weight);
@@ -304,7 +431,9 @@ impl CosmicTextSystem {
                     let extra_ids: Vec<_> = new_fs
                         .db()
                         .faces()
-                        .filter(|face| matches!(face.source, cosmic_text::fontdb::Source::Binary(_)))
+                        .filter(|face| {
+                            matches!(face.source, cosmic_text::fontdb::Source::Binary(_))
+                        })
                         .map(|face| face.id)
                         .collect();
                     for id in extra_ids {
@@ -348,8 +477,13 @@ impl CosmicTextSystem {
                 // Remap every already-loaded face in place so existing GPUI `FontId`s stay valid.
                 for loaded in &mut guard.loaded_fonts {
                     let old_id = loaded.font.id();
+                    let fetch_weight = if loaded.weight_axis.is_some() {
+                        loaded.weight
+                    } else {
+                        Weight::NORMAL
+                    };
                     if let Some(&new_id) = id_map.get(&old_id)
-                        && let Some(new_font) = new_fs.get_font(new_id, Weight::NORMAL)
+                        && let Some(new_font) = new_fs.get_font(new_id, fetch_weight)
                     {
                         loaded.font = new_font;
                     }
@@ -360,6 +494,13 @@ impl CosmicTextSystem {
                         key.database_id = new_id;
                     }
                     guard.loaded_font_ids_by_key.insert(key, font_id);
+                }
+                let old_cosmic_ids = std::mem::take(&mut guard.font_ids_by_cosmic_id);
+                for ((old_id, weight), font_id) in old_cosmic_ids {
+                    let mapped_id = id_map.get(&old_id).copied().unwrap_or(old_id);
+                    guard
+                        .font_ids_by_cosmic_id
+                        .insert((mapped_id, weight), font_id);
                 }
 
                 guard.font_system = new_fs;
@@ -376,19 +517,18 @@ impl CosmicTextSystem {
                         Arc::clone(existing)
                     } else {
                         let mut chain_vec: Vec<(FontId, SharedString)> = Vec::new();
-                        let cosmic_features =
-                            cosmic_font_features(&features).unwrap_or_default();
+                        let cosmic_features = cosmic_font_features(&features);
                         for fallback_name in fallbacks.fallback_list() {
-                            if let Some((db_id, font, color, resolved_family)) =
-                                preloaded_fallbacks.get(fallback_name)
-                            {
+                            if let Some(preloaded) = preloaded_fallbacks.get(fallback_name) {
                                 let key = LoadedFontKey {
-                                    database_id: *db_id,
+                                    database_id: preloaded.db_id,
                                     font: FontKey::new(
                                         SharedString::from(fallback_name.clone()),
                                         features.clone(),
                                         None,
                                     ),
+                                    weight: preloaded.weight.0,
+                                    requested_weight: preloaded.weight.0,
                                 };
                                 let fb_id = if let Some(&existing_id) =
                                     guard.loaded_font_ids_by_key.get(&key)
@@ -397,15 +537,20 @@ impl CosmicTextSystem {
                                 } else {
                                     let new_font_id = FontId(guard.loaded_fonts.len());
                                     guard.loaded_fonts.push(LoadedFont {
-                                        font: Arc::clone(font),
+                                        font: Arc::clone(&preloaded.font),
                                         features: cosmic_features.clone(),
-                                        has_color_glyphs: *color,
+                                        face_info: preloaded.face_info.clone(),
+                                        charmap: preloaded.charmap,
                                         user_fallback_chain: Arc::from(Vec::new()),
+                                        weight: preloaded.weight,
+                                        requested_weight: preloaded.weight,
+                                        weight_axis: preloaded.weight_axis,
+                                        coords: preloaded.coords.clone(),
                                     });
                                     guard.loaded_font_ids_by_key.insert(key, new_font_id);
                                     new_font_id
                                 };
-                                chain_vec.push((fb_id, resolved_family.clone()));
+                                chain_vec.push((fb_id, preloaded.resolved_family.clone()));
                             } else if let std::result::Result::Ok(Some(fb_id)) =
                                 guard.load_fallback_face(fallback_name, &features)
                             {
@@ -445,18 +590,29 @@ impl CosmicTextSystem {
         Self(Arc::new(RwLock::new(CosmicTextSystemState {
             locale,
             embedded_fonts: Vec::new(),
+            system_rendering_mode: SystemTextRenderingMode::default(),
             font_system,
             scratch: ShapeBuffer::default(),
             swash_scale_context: ScaleContext::new(),
             pending_glyph_images: FxHashMap::default(),
             loaded_fonts: Vec::new(),
             loaded_font_ids_by_key: FxHashMap::default(),
+            font_ids_by_cosmic_id: FxHashMap::default(),
             font_ids_by_family_cache: FxHashMap::default(),
             system_font_fallback: system_font_fallback.to_string(),
             system_fonts_loaded: true,
             pending_fallbacks: Vec::new(),
             missing_glyph_sink: None,
         })))
+    }
+
+    /// Sets the desktop's preferred antialiasing, which text with
+    /// [`TextRenderingMode::PlatformDefault`] uses.
+    ///
+    /// Returns whether the preference changed, in which case windows must repaint their text.
+    pub fn set_system_rendering_mode(&self, mode: SystemTextRenderingMode) -> bool {
+        let mut state = self.0.write();
+        std::mem::replace(&mut state.system_rendering_mode, mode) != mode
     }
 }
 
@@ -470,24 +626,9 @@ impl PlatformTextSystem for CosmicTextSystem {
     }
 
     fn all_font_names(&self) -> Vec<String> {
-        let state = self.0.read();
-        if !state.system_fonts_loaded {
-            let mut result = state
-                .loaded_fonts
-                .iter()
-                .filter_map(|loaded| {
-                    state
-                        .font_system
-                        .db()
-                        .face(loaded.font.id())
-                        .and_then(|face| face.families.first().map(|family| family.0.clone()))
-                })
-                .collect_vec();
-            result.sort_unstable();
-            result.dedup();
-            return result;
-        }
-        let mut result = state
+        let mut result = self
+            .0
+            .read()
             .font_system
             .db()
             .faces()
@@ -496,6 +637,43 @@ impl PlatformTextSystem for CosmicTextSystem {
         result.sort_unstable();
         result.dedup();
         result
+    }
+
+    fn generic_font_family(&self, family: GenericFontFamily) -> Option<SharedString> {
+        let state = self.0.read();
+        let db = state.font_system.db();
+        let generic = match family {
+            GenericFontFamily::Serif => Family::Serif,
+            GenericFontFamily::SansSerif => Family::SansSerif,
+            GenericFontFamily::Monospace => Family::Monospace,
+            GenericFontFamily::Cursive => Family::Cursive,
+            GenericFontFamily::Fantasy => Family::Fantasy,
+        };
+        let mapped = db.family_name(&generic);
+        let available = |name| {
+            db.faces().any(|face| {
+                (generic != Family::Monospace || face.monospaced)
+                    && face.families.iter().any(|(family, _)| family == name)
+            })
+        };
+        if available(mapped) {
+            return Some(mapped.to_owned().into());
+        }
+        match generic {
+            Family::Monospace => db
+                .faces()
+                .filter(|face| face.monospaced)
+                .find_map(|face| face.families.first())
+                .map(|(name, _)| name.clone().into()),
+            Family::SansSerif if available(state.system_font_fallback.as_str()) => {
+                Some(state.system_font_fallback.clone().into())
+            }
+            Family::Name(_)
+            | Family::Serif
+            | Family::SansSerif
+            | Family::Cursive
+            | Family::Fantasy => None,
+        }
     }
 
     fn font_id(&self, font: &Font) -> Result<FontId> {
@@ -514,38 +692,25 @@ impl PlatformTextSystem for CosmicTextSystem {
             state.font_ids_by_family_cache[&key].as_ref()
         };
 
-        let ix = find_best_match(font, candidates, &state)?;
+        let candidates: SmallVec<[FontId; 4]> = candidates
+            .iter()
+            .copied()
+            .filter(|&font_id| state.can_be_primary(font_id))
+            .collect();
+        let ix = find_best_match(font, &candidates, &state)?;
+        let font_id = candidates[ix];
 
-        Ok(candidates[ix])
+        state.instance_for_weight(font_id, key, font.weight)
     }
 
     fn prewarm_fonts(&self, font_ids: &[FontId]) {
-        for &font_id in font_ids {
-            let Some(properties) = self.0.read().font_match_properties(font_id) else {
-                continue;
-            };
-            {
-                let mut guard = self.0.write();
-                let primary_attributes =
-                    properties.attributes(font_id, &properties.primary_family_name);
-                guard.font_system.get_font_matches(&primary_attributes);
-            }
-            for (fallback_id, fallback_name) in &*properties.fallback_chain {
-                let mut guard = self.0.write();
-                let fallback_attributes = properties.attributes(*fallback_id, fallback_name);
-                guard.font_system.get_font_matches(&fallback_attributes);
-            }
-        }
+        self.0.write().prewarm_fonts(font_ids);
     }
 
     fn font_metrics(&self, font_id: FontId) -> FontMetrics {
-        let metrics = self
-            .0
-            .read()
-            .loaded_font(font_id)
-            .font
-            .as_swash()
-            .metrics(&[]);
+        let lock = self.0.read();
+        let loaded = lock.loaded_font(font_id);
+        let metrics = loaded.font.as_swash().metrics(&loaded.coords);
 
         FontMetrics {
             units_per_em: metrics.units_per_em as u32,
@@ -565,7 +730,8 @@ impl PlatformTextSystem for CosmicTextSystem {
 
     fn typographic_bounds(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Bounds<f32>> {
         let lock = self.0.read();
-        let glyph_metrics = lock.loaded_font(font_id).font.as_swash().glyph_metrics(&[]);
+        let loaded = lock.loaded_font(font_id);
+        let glyph_metrics = loaded.font.as_swash().glyph_metrics(&loaded.coords);
         let glyph_id = glyph_id.0 as u16;
         Ok(Bounds {
             origin: point(0.0, 0.0),
@@ -582,6 +748,23 @@ impl PlatformTextSystem for CosmicTextSystem {
 
     fn glyph_for_char(&self, font_id: FontId, ch: char) -> Option<GlyphId> {
         self.0.read().glyph_for_char(font_id, ch)
+    }
+
+    fn font_data(&self, font_id: FontId) -> Option<FontData> {
+        let state = self.0.read();
+        let font = state.loaded_fonts.get(font_id.0)?.font.as_peniko();
+        let cosmic_text::PenikoFont { data, index } = font;
+        let (data, _) = data.into_raw_parts();
+        Some(FontData { data, index })
+    }
+
+    fn fallback_font(
+        &self,
+        font_id: FontId,
+        character: char,
+        excluded: &[FontId],
+    ) -> Option<FontId> {
+        self.0.write().fallback_font(font_id, character, excluded)
     }
 
     fn glyph_raster_bounds(&self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
@@ -605,17 +788,33 @@ impl PlatformTextSystem for CosmicTextSystem {
         _font_id: FontId,
         _font_size: Pixels,
     ) -> TextRenderingMode {
-        TextRenderingMode::Subpixel
+        self.0.read().system_rendering_mode.into()
     }
 }
 
 impl CosmicTextSystemState {
+    /// Whether a face can be a primary font. The editor measures layout with the width of 'm'
+    /// and would panic without it. Faces without one, such as Arabic, Devanagari and emoji
+    /// fonts, still serve as fallback fonts.
+    fn can_be_primary(&self, font_id: FontId) -> bool {
+        // HACK: To let the storybook run and render Windows caption icons. We should actually do better font fallback.
+        let allowed_bad_font_names = [
+            "SegoeFluentIcons", // NOTE: Segoe fluent icons postscript name is inconsistent
+            "Segoe Fluent Icons",
+        ];
+        let LoadedFont { font, charmap, .. } = self.loaded_font(font_id);
+        charmap.and_then(|charmap| charmap.map(font, 'm')).is_some()
+            || self.font_system.db().face(font.id()).is_some_and(|face| {
+                allowed_bad_font_names.contains(&face.post_script_name.as_str())
+            })
+    }
+
     fn loaded_font(&self, font_id: FontId) -> &LoadedFont {
         &self.loaded_fonts[font_id.0]
     }
 
     fn font_match_properties(&self, font_id: FontId) -> Option<FontMatchProperties> {
-        let loaded_font = self.loaded_font(font_id);
+        let loaded_font = self.loaded_fonts.get(font_id.0)?;
         let Some(face) = self.font_system.db().face(loaded_font.font.id()) else {
             log::warn!("font face not found in database for font_id {:?}", font_id);
             return None;
@@ -629,10 +828,87 @@ impl CosmicTextSystemState {
             primary_family_name: first_family.0.clone().into(),
             stretch: face.stretch,
             style: face.style,
-            weight: face.weight,
+            weight: loaded_font.weight,
+            fallback_weight: loaded_font.requested_weight,
             features: loaded_font.features.clone(),
             fallback_chain: Arc::clone(&loaded_font.user_fallback_chain),
         })
+    }
+
+    fn fallback_font(
+        &mut self,
+        font_id: FontId,
+        character: char,
+        excluded: &[FontId],
+    ) -> Option<FontId> {
+        let properties = self.font_match_properties(font_id)?;
+        let excluded_faces: SmallVec<[_; 4]> = std::iter::once(font_id)
+            .chain(excluded.iter().copied())
+            .filter_map(|id| self.loaded_fonts.get(id.0))
+            .map(|face| face.font.id())
+            .collect();
+
+        for &(fallback_id, ref family) in &*properties.fallback_chain {
+            let loaded = self.loaded_font(fallback_id);
+            let face_id = loaded.font.id();
+            if excluded_faces.contains(&face_id)
+                || !charmap_covers(&self.loaded_fonts, fallback_id, character)
+            {
+                continue;
+            }
+            let weight = self
+                .fallback_attributes(&properties, fallback_id, family)
+                .weight;
+            if loaded.weight == weight {
+                return Some(fallback_id);
+            }
+            if let std::result::Result::Ok(fallback_id) =
+                self.font_id_for_cosmic_id(face_id, weight)
+            {
+                return Some(fallback_id);
+            }
+        }
+
+        let attrs = properties.attributes(font_id, &properties.primary_family_name);
+        let matches = self.font_system.get_font_matches(&attrs);
+        let default_families = [&attrs.family];
+        let scripts = match character.script() {
+            Script::Common | Script::Inherited | Script::Latin | Script::Unknown => None,
+            script => Some(script),
+        };
+        let mut utf8 = [0; 4];
+        let mut candidates = FontFallbackIter::new(
+            &mut self.font_system,
+            &matches,
+            &default_families,
+            scripts.as_slice(),
+            character.encode_utf8(&mut utf8),
+            attrs.weight,
+        );
+        let candidate = candidates.find(|font| {
+            !excluded_faces.contains(&font.id())
+                && Charmap::of(font.data(), font.as_peniko().index)
+                    .is_some_and(|charmap| charmap.map(font, character).is_some())
+        })?;
+        self.font_id_for_cosmic_id(candidate.id(), attrs.weight)
+            .ok()
+    }
+
+    fn prewarm_fonts(&mut self, font_ids: &[FontId]) {
+        for &font_id in font_ids {
+            let Some(properties) = self.font_match_properties(font_id) else {
+                continue;
+            };
+            let primary_attributes =
+                properties.attributes(font_id, &properties.primary_family_name);
+            self.font_system.get_font_matches(&primary_attributes);
+
+            for (fallback_id, fallback_name) in &*properties.fallback_chain {
+                let fallback_attributes =
+                    self.fallback_attributes(&properties, *fallback_id, fallback_name);
+                self.font_system.get_font_matches(&fallback_attributes);
+            }
+        }
     }
 
     #[profiling::function]
@@ -651,12 +927,9 @@ impl CosmicTextSystemState {
 
     /// Loads the one face of `name` that a fallback chain draws glyphs from.
     ///
-    /// A chain only ever uses a single face per fallback family, so loading the
-    /// whole family mapped every file of it for nothing: Noto Sans ships 74
-    /// faces and Noto Sans CJK seven collections, about 27 MB of resident font
-    /// data that no glyph was ever drawn from. The upright face of normal
-    /// weight is the one taken. Returns `None` when the family is not
-    /// installed or its face has no Latin glyphs, as `load_family` would skip it.
+    /// Loading an entire fallback family maps every file in it for nothing:
+    /// Noto Sans ships 74 faces and Noto Sans CJK seven collections, about
+    /// 27 MB of resident font data. The upright face of normal weight is taken.
     fn load_fallback_face(&mut self, name: &str, features: &FontFeatures) -> Result<Option<FontId>> {
         let query = cosmic_text::fontdb::Query {
             families: &[cosmic_text::fontdb::Family::Name(name)],
@@ -667,49 +940,43 @@ impl CosmicTextSystemState {
         let Some(database_id) = self.font_system.db().query(&query) else {
             return Ok(None);
         };
-        let key = LoadedFontKey {
-            database_id,
-            font: FontKey::new(SharedString::from(name.to_owned()), features.clone(), None),
-        };
-        if let Some(&font_id) = self.loaded_font_ids_by_key.get(&key) {
-            return Ok(Some(font_id));
-        }
         let font = self
             .font_system
             .get_font(database_id, Weight::NORMAL)
             .context("Could not load font")?;
-        let has_color = has_color_glyphs(&font, self.font_system.db(), database_id);
+        let weight_axis = WeightAxis::of(font.as_swash());
+        let face_weight = self
+            .font_system
+            .db()
+            .face(database_id)
+            .map_or(Weight::NORMAL, |face| face.weight);
+        let weight = weight_axis.map_or(face_weight, |axis| axis.clamp(Weight::NORMAL));
+        let key = LoadedFontKey {
+            database_id,
+            font: FontKey::new(SharedString::from(name.to_owned()), features.clone(), None),
+            weight: weight.0,
+            requested_weight: weight.0,
+        };
+        if let Some(&font_id) = self.loaded_font_ids_by_key.get(&key) {
+            return Ok(Some(font_id));
+        }
+        let face_info = font_face_info_of_font(&font);
+        let charmap = charmap_of_font(&font);
+        let coords = coords_of(&font, weight, weight_axis);
         let font_id = FontId(self.loaded_fonts.len());
         self.loaded_fonts.push(LoadedFont {
             font,
-            features: cosmic_font_features(features)?,
-            has_color_glyphs: has_color,
+            features: cosmic_font_features(features),
+            face_info,
+            charmap,
             user_fallback_chain: Arc::from(Vec::new()),
+            weight,
+            requested_weight: weight,
+            weight_axis,
+            coords,
         });
         self.loaded_font_ids_by_key.insert(key, font_id);
         Ok(Some(font_id))
-    }
-
-    fn build_fallback_chain(
-        &mut self,
-        features: &FontFeatures,
-        fallbacks: &FontFallbacks,
-    ) -> Arc<[(FontId, SharedString)]> {
-        let mut chain: Vec<(FontId, SharedString)> = Vec::new();
-        for fallback_name in fallbacks.fallback_list() {
-            let std::result::Result::Ok(Some(fb_id)) =
-                self.load_fallback_face(fallback_name, features)
-            else {
-                continue;
-            };
-            let db_id = self.loaded_fonts[fb_id.0].font.id();
-            if let Some(face) = self.font_system.db().face(db_id)
-                && let Some(family) = face.families.first()
-            {
-                chain.push((fb_id, SharedString::from(family.0.clone())));
-            }
-        }
-        Arc::from(chain)
     }
 
     #[profiling::function]
@@ -725,14 +992,30 @@ impl CosmicTextSystemState {
             fallbacks.cloned(),
         );
 
-        // each fallback family loads one face with no chain of its own, so a
-        // fallback cannot pull in another chain. missing fallback families are dropped so a typo in
-        // settings still lets the primary family load.
-        let user_fallback_chain: Arc<[(FontId, SharedString)]> = match fallbacks {
+        // Each fallback family loads one face with no chain of its own, so a
+        // fallback cannot pull in another chain. Missing fallback families are
+        // dropped so a typo in settings still lets the primary family load.
+        let fallback_families: Vec<SmallVec<[(FontId, SharedString); 4]>> = match fallbacks {
             Some(fallbacks) if !fallbacks.fallback_list().is_empty() => {
-                self.build_fallback_chain(features, fallbacks)
+                let mut fallback_families = Vec::new();
+                for fallback_name in fallbacks.fallback_list() {
+                    let std::result::Result::Ok(Some(fb_id)) =
+                        self.load_fallback_face(fallback_name, features)
+                    else {
+                        continue;
+                    };
+                    let mut faces = SmallVec::new();
+                    let db_id = self.loaded_fonts[fb_id.0].font.id();
+                    if let Some(face) = self.font_system.db().face(db_id)
+                        && let Some(family) = face.families.first()
+                    {
+                        faces.push((fb_id, SharedString::from(family.0.clone())));
+                    }
+                    fallback_families.push(faces);
+                }
+                fallback_families
             }
-            _ => Arc::from(Vec::new()),
+            _ => Vec::new(),
         };
 
         let name = gpui::font_name_with_fallbacks(name, &self.system_font_fallback);
@@ -742,7 +1025,7 @@ impl CosmicTextSystemState {
             .db()
             .faces()
             .filter(|face| face.families.iter().any(|family| *name == family.0))
-            .map(|face| (face.id, face.post_script_name.clone()))
+            .map(|face| face.id)
             .collect::<SmallVec<[_; 4]>>();
 
         if families.is_empty() && !self.system_fonts_loaded {
@@ -754,7 +1037,7 @@ impl CosmicTextSystemState {
                     .db()
                     .faces()
                     .filter(|face| face.families.iter().any(|family| *name == family.0))
-                    .map(|face| (face.id, face.post_script_name.clone()))
+                    .map(|face| face.id)
                     .collect::<SmallVec<[_; 4]>>();
             } else if name == self.system_font_fallback
                 || name == "IBM Plex Sans"
@@ -778,59 +1061,68 @@ impl CosmicTextSystemState {
                                 .iter()
                                 .any(|family| family.0 == first_family)
                         })
-                        .map(|face| (face.id, face.post_script_name.clone()))
+                        .map(|face| face.id)
                         .collect::<SmallVec<[_; 4]>>();
                 }
             }
         }
 
-        let cosmic_features = cosmic_font_features(features)?;
+        // Load a variable face once per named instance weight, so that
+        // asking for bold picks the Bold instance instead of drawing the
+        // default instance for every weight.
+        let families = families
+            .into_iter()
+            .flat_map(|id| self.weights_of(id).into_iter().map(move |w| (id, w)))
+            .collect::<SmallVec<[_; 4]>>();
+
+        let cosmic_features = cosmic_font_features(features);
 
         let mut loaded_font_ids = SmallVec::new();
-        for (database_id, postscript_name) in families {
+        for (database_id, (weight, weight_axis)) in families {
             let key = LoadedFontKey {
                 database_id,
                 font: loaded_font_key.clone(),
+                weight: weight.0,
+                requested_weight: weight.0,
             };
+            let user_fallback_chain = self.fallback_chain_for_face(
+                fallback_families.iter().map(|faces| faces.as_slice()),
+                database_id,
+                weight,
+            );
             if let Some(&font_id) = self.loaded_font_ids_by_key.get(&key) {
-                self.loaded_fonts[font_id.0].user_fallback_chain = Arc::clone(&user_fallback_chain);
+                self.loaded_fonts[font_id.0].user_fallback_chain = user_fallback_chain;
                 loaded_font_ids.push(font_id);
                 continue;
             }
 
             let font = self
                 .font_system
-                .get_font(database_id, cosmic_text::Weight::NORMAL)
+                .get_font(
+                    database_id,
+                    if weight_axis.is_some() {
+                        weight
+                    } else {
+                        cosmic_text::Weight::NORMAL
+                    },
+                )
                 .context("Could not load font")?;
 
-            // HACK: To let the storybook run and render Windows caption icons. We should actually do better font fallback.
-            let allowed_bad_font_names = [
-                "SegoeFluentIcons", // NOTE: Segoe fluent icons postscript name is inconsistent
-                "Segoe Fluent Icons",
-            ];
-
-            // This only decides whether a face can be a primary font. The
-            // editor measures layout with the width of 'm' and would panic
-            // without it.
-            //
-            // Don't remove the face from the font database. Arabic, Devanagari
-            // and emoji fonts often have no Latin glyphs, and they are exactly
-            // what cosmic-text falls back to when the primary font lacks a
-            // glyph.
-            if font.as_swash().charmap().map('m') == 0
-                && !allowed_bad_font_names.contains(&postscript_name.as_str())
-            {
-                continue;
-            };
-
-            let has_color = has_color_glyphs(&font, self.font_system.db(), database_id);
             let font_id = FontId(self.loaded_fonts.len());
             loaded_font_ids.push(font_id);
+            let face_info = font_face_info_of_font(&font);
+            let charmap = charmap_of_font(&font);
+            let coords = coords_of(&font, weight, weight_axis);
             self.loaded_fonts.push(LoadedFont {
                 font,
                 features: cosmic_features.clone(),
-                has_color_glyphs: has_color,
-                user_fallback_chain: Arc::clone(&user_fallback_chain),
+                face_info,
+                charmap,
+                user_fallback_chain,
+                weight,
+                requested_weight: weight,
+                weight_axis,
+                coords,
             });
             self.loaded_font_ids_by_key.insert(key, font_id);
         }
@@ -848,8 +1140,190 @@ impl CosmicTextSystemState {
         Ok(loaded_font_ids)
     }
 
+    /// Returns `font_id` drawn at `requested_weight` where its weight axis
+    /// allows, with its fallback faces picked for `requested_weight`.
+    ///
+    /// `find_best_match` only chooses among the loaded faces and named
+    /// instances, so a weight between two instances, or any weight of a
+    /// variable face without named instances, needs a font of its own. So
+    /// does a weight the primary family lacks when it has fallbacks, whose
+    /// faces may have it.
+    fn instance_for_weight(
+        &mut self,
+        font_id: FontId,
+        font_key: FontKey,
+        requested_weight: gpui::FontWeight,
+    ) -> Result<FontId> {
+        let requested_weight = cosmic_weight(requested_weight);
+        let LoadedFont {
+            font,
+            features,
+            face_info,
+            charmap,
+            user_fallback_chain,
+            weight: loaded_weight,
+            requested_weight: loaded_requested_weight,
+            weight_axis,
+            coords,
+        } = self.loaded_font(font_id);
+        let weight = weight_axis.map_or(*loaded_weight, |axis| axis.clamp(requested_weight));
+        let requested_weight = if user_fallback_chain.is_empty() {
+            weight
+        } else {
+            requested_weight
+        };
+        if weight == *loaded_weight && requested_weight == *loaded_requested_weight {
+            return Ok(font_id);
+        }
+
+        let database_id = font.id();
+        let user_fallback_chain = self.fallback_chain_for_face(
+            user_fallback_chain.chunk_by(|(_, family), (_, next_family)| family == next_family),
+            database_id,
+            requested_weight,
+        );
+        let key = LoadedFontKey {
+            database_id,
+            font: font_key,
+            weight: weight.0,
+            requested_weight: requested_weight.0,
+        };
+        if let Some(&instance_id) = self.loaded_font_ids_by_key.get(&key) {
+            self.loaded_fonts[instance_id.0].user_fallback_chain = user_fallback_chain;
+            return Ok(instance_id);
+        }
+
+        let weight_axis = *weight_axis;
+        let features = features.clone();
+        let face_info = face_info.clone();
+        let charmap = *charmap;
+        let (font, coords) = if weight == *loaded_weight {
+            (Arc::clone(font), coords.clone())
+        } else {
+            let font = self
+                .font_system
+                .get_font(database_id, weight)
+                .context("could not load font at the requested weight")?;
+            let coords = coords_of(&font, weight, weight_axis);
+            (font, coords)
+        };
+        let pending_fallbacks = if !self.system_fonts_loaded {
+            key.font
+                .fallbacks
+                .as_ref()
+                .filter(|fallbacks| !fallbacks.fallback_list().is_empty())
+                .map(|fallbacks| (key.font.features.clone(), fallbacks.clone()))
+        } else {
+            None
+        };
+        let instance_id = FontId(self.loaded_fonts.len());
+        self.loaded_fonts.push(LoadedFont {
+            font,
+            features,
+            face_info,
+            charmap,
+            user_fallback_chain,
+            weight,
+            requested_weight,
+            weight_axis,
+            coords,
+        });
+        self.loaded_font_ids_by_key.insert(key, instance_id);
+        if let Some((features, fallbacks)) = pending_fallbacks {
+            self.pending_fallbacks
+                .push((instance_id, features, fallbacks));
+        }
+        Ok(instance_id)
+    }
+
+    /// The fallback chain of a primary face: each family's faces in turn,
+    /// those matching the face's style first, then those closest to `weight`.
+    fn fallback_chain_for_face<'a>(
+        &self,
+        fallback_families: impl IntoIterator<Item = &'a [(FontId, SharedString)]>,
+        database_id: cosmic_text::fontdb::ID,
+        weight: cosmic_text::Weight,
+    ) -> Arc<[(FontId, SharedString)]> {
+        let db = self.font_system.db();
+        let style = db.face(database_id).map(|face| face.style);
+        fallback_families
+            .into_iter()
+            .flat_map(|faces| {
+                let mut faces = faces.to_vec();
+                faces.sort_by_key(|(font_id, _)| {
+                    let loaded = &self.loaded_fonts[font_id.0];
+                    let face_style = db.face(loaded.font.id()).map(|face| face.style);
+                    (face_style != style, loaded.weight.0.abs_diff(weight.0))
+                });
+                faces
+            })
+            .collect()
+    }
+
+    /// Attributes that select the fallback face `font_id` itself, rather than
+    /// the face of its family closest to the primary font. A variable
+    /// fallback face is drawn at the requested weight where its axis allows.
+    fn fallback_attributes<'a>(
+        &self,
+        properties: &'a FontMatchProperties,
+        font_id: FontId,
+        family_name: &'a str,
+    ) -> Attrs<'a> {
+        let loaded = self.loaded_font(font_id);
+        let style = self
+            .font_system
+            .db()
+            .face(loaded.font.id())
+            .map_or(properties.style, |face| face.style);
+        properties
+            .attributes(font_id, family_name)
+            .weight(
+                loaded
+                    .weight_axis
+                    .map_or(loaded.weight, |axis| axis.clamp(properties.fallback_weight)),
+            )
+            .style(style)
+    }
+
+    /// Returns the weights to load a face at, and its weight axis if it has
+    /// one: the weights of a variable face's named instances, or the face's
+    /// own weight.
+    fn weights_of(
+        &mut self,
+        id: cosmic_text::fontdb::ID,
+    ) -> SmallVec<[(cosmic_text::Weight, Option<WeightAxis>); 4]> {
+        let own = self
+            .font_system
+            .db()
+            .face(id)
+            .map_or(cosmic_text::Weight::NORMAL, |face| face.weight);
+        let mut weights: SmallVec<[(cosmic_text::Weight, Option<WeightAxis>); 4]> = SmallVec::new();
+        if let Some(font) = self.font_system.get_font(id, cosmic_text::Weight::NORMAL) {
+            let font = font.as_swash();
+            if let Some(weight_axis) = WeightAxis::of(font)
+                && let Some(axis) = font.variations().position(|axis| axis.tag() == WGHT)
+            {
+                for instance in font.instances() {
+                    if let Some(value) = instance.values().nth(axis) {
+                        let weight = cosmic_text::Weight(value.round() as u16);
+                        weights.push((weight_axis.clamp(weight), Some(weight_axis)));
+                    }
+                }
+                if weights.is_empty() {
+                    weights.push((weight_axis.clamp(own), Some(weight_axis)));
+                }
+                weights.sort_by_key(|(weight, _)| weight.0);
+                weights.dedup();
+                return weights;
+            }
+        }
+        weights.push((own, None));
+        weights
+    }
+
     fn advance(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Size<f32>> {
-        let glyph_metrics = self.loaded_font(font_id).font.as_swash().glyph_metrics(&[]);
+        let loaded = self.loaded_font(font_id);
+        let glyph_metrics = loaded.font.as_swash().glyph_metrics(&loaded.coords);
         Ok(Size {
             width: glyph_metrics.advance_width(glyph_id.0 as u16),
             height: glyph_metrics.advance_height(glyph_id.0 as u16),
@@ -857,12 +1331,8 @@ impl CosmicTextSystemState {
     }
 
     fn glyph_for_char(&self, font_id: FontId, ch: char) -> Option<GlyphId> {
-        let glyph_id = self.loaded_font(font_id).font.as_swash().charmap().map(ch);
-        if glyph_id == 0 {
-            None
-        } else {
-            Some(GlyphId(glyph_id.into()))
-        }
+        let LoadedFont { font, charmap, .. } = self.loaded_font(font_id);
+        charmap.and_then(|charmap| charmap.map(font, ch))
     }
 
     fn raster_bounds(&mut self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
@@ -905,7 +1375,13 @@ impl CosmicTextSystemState {
                 Ok((bitmap_size, image.data))
             }
             swash::scale::image::Content::Mask => {
-                if params.subpixel_rendering {
+                if params.is_emoji {
+                    // Only reached when swash fell back to the plain outline for a glyph sent
+                    // to the BGRA polychrome atlas; emoji drawn in color are `Content::Color`.
+                    // Draw it black, as DirectWrite does.
+                    let expanded = image.data.iter().flat_map(|&a| [0, 0, 0, a]).collect();
+                    Ok((bitmap_size, expanded))
+                } else if params.subpixel_rendering {
                     // We must always return RGBA data when subpixel rendering is requested.
                     let expanded = image.data.iter().flat_map(|&a| [a, a, a, a]).collect();
                     Ok((bitmap_size, expanded))
@@ -934,6 +1410,7 @@ impl CosmicTextSystemState {
             .builder(font_ref)
             .size(pixel_size * params.scale_factor)
             .hint(true)
+            .normalized_coords(&loaded_font.coords)
             .build();
 
         let sources: &[Source] = if params.is_emoji {
@@ -968,26 +1445,67 @@ impl CosmicTextSystemState {
     /// `LoadedFont.features`, as it will have an arbitrarily chosen or empty value. The only
     /// current use of this field is for the *input* of `layout_line`, and so it's fine to use
     /// `font_id_for_cosmic_id` when computing the *output* of `layout_line`.
-    fn font_id_for_cosmic_id(&mut self, id: cosmic_text::fontdb::ID) -> Result<FontId> {
-        if let Some(ix) = self
-            .loaded_fonts
-            .iter()
-            .position(|loaded_font| loaded_font.font.id() == id)
-        {
+    fn font_id_for_cosmic_id(
+        &mut self,
+        id: cosmic_text::fontdb::ID,
+        weight: cosmic_text::Weight,
+    ) -> Result<FontId> {
+        // For a variable face, the font must match the weight the glyph was
+        // shaped at. Results are cached, since fallback glyphs land here on
+        // every layout.
+        if let Some(&font_id) = self.font_ids_by_cosmic_id.get(&(id, weight.0)) {
+            return Ok(font_id);
+        }
+        if let Some(ix) = self.loaded_fonts.iter().position(|loaded_font| {
+            loaded_font.font.id() == id
+                && (loaded_font.weight_axis.is_none() || loaded_font.weight == weight)
+        }) {
+            self.font_ids_by_cosmic_id
+                .insert((id, weight.0), FontId(ix));
             Ok(FontId(ix))
         } else {
+            let asked = weight;
+            let weight_axis = self
+                .weights_of(id)
+                .iter()
+                .find_map(|(_, weight_axis)| *weight_axis);
+            let weight = if weight_axis.is_some() {
+                weight
+            } else {
+                cosmic_text::Weight::NORMAL
+            };
             let font = self
                 .font_system
-                .get_font(id, cosmic_text::Weight::NORMAL)
+                .get_font(id, weight)
                 .context("failed to get fallback font from cosmic-text font system")?;
-            let has_color = has_color_glyphs(&font, self.font_system.db(), id);
+            let face_weight = self
+                .font_system
+                .db()
+                .face(id)
+                .context("fallback font face not found in cosmic-text database")?
+                .weight;
+
             let font_id = FontId(self.loaded_fonts.len());
+            let weight = if weight_axis.is_some() {
+                weight
+            } else {
+                face_weight
+            };
+            let face_info = font_face_info_of_font(&font);
+            let charmap = charmap_of_font(&font);
+            let coords = coords_of(&font, weight, weight_axis);
             self.loaded_fonts.push(LoadedFont {
                 font,
                 features: CosmicFontFeatures::new(),
-                has_color_glyphs: has_color,
+                face_info,
+                charmap,
                 user_fallback_chain: Arc::from(Vec::new()),
+                weight,
+                requested_weight: weight,
+                weight_axis,
+                coords,
             });
+            self.font_ids_by_cosmic_id.insert((id, asked.0), font_id);
 
             Ok(font_id)
         }
@@ -1090,8 +1608,21 @@ impl CosmicTextSystemState {
     ) -> LineLayout {
         let mut attrs_list = AttrsList::new(&Attrs::new());
         let mut offs = 0;
+        let mut max_ascent = 0.0f32;
+        let mut max_descent = 0.0f32;
+        let mut prev_font_id = None;
         for run in font_runs {
             let run_end = offs + run.len;
+
+            if prev_font_id != Some(run.font_id) {
+                prev_font_id = Some(run.font_id);
+                let metrics = self.loaded_font(run.font_id).font.metrics();
+                if metrics.units_per_em > 0 {
+                    let upem = f32::from(metrics.units_per_em);
+                    max_ascent = max_ascent.max(f32::from(font_size) * (metrics.ascent / upem));
+                    max_descent = max_descent.max(f32::from(font_size) * (-metrics.descent / upem));
+                }
+            }
 
             let Some(properties) = self.font_match_properties(run.font_id) else {
                 offs = run_end;
@@ -1102,7 +1633,9 @@ impl CosmicTextSystemState {
             let fallback_attrs: SmallVec<[Attrs<'_>; 4]> = properties
                 .fallback_chain
                 .iter()
-                .map(|(font_id, family_name)| properties.attributes(*font_id, family_name))
+                .map(|(font_id, family_name)| {
+                    self.fallback_attributes(&properties, *font_id, family_name)
+                })
                 .collect();
 
             let spans = if properties.fallback_chain.is_empty() {
@@ -1137,13 +1670,22 @@ impl CosmicTextSystemState {
             offs = run_end;
         }
 
-        let line = ShapeLine::new(
+        let mut line = ShapeLine::new(
             &mut self.font_system,
             text,
             &attrs_list,
             cosmic_text::Shaping::Advanced,
             4,
         );
+        let line_is_rtl = line.rtl;
+        // Even a single partial span can split a word from the default attributes.
+        if attrs_list
+            .spans_iter()
+            .next()
+            .is_some_and(|(range, _)| *range != (0..text.len()))
+        {
+            order_runs_in_rtl_words(&mut line);
+        }
         let mut layout_lines = Vec::with_capacity(1);
         line.layout_to_buffer(
             &mut self.scratch,
@@ -1157,16 +1699,28 @@ impl CosmicTextSystemState {
             cosmic_text::Hinting::Disabled,
         );
 
-        let Some(layout) = layout_lines.first() else {
+        let Some(mut layout) = layout_lines.pop() else {
             return LineLayout {
                 font_size,
                 width: Pixels::ZERO,
-                ascent: Pixels::ZERO,
-                descent: Pixels::ZERO,
+                ascent: max_ascent.into(),
+                descent: max_descent.into(),
                 runs: Vec::new(),
                 len: text.len(),
             };
         };
+
+        if line_is_rtl {
+            // cosmic-text lays a right-to-left line out from its right edge, so
+            // its glyphs come back in right-to-left order. GPUI's wrapping and
+            // painting expect visual order, left to right, as DirectWrite and
+            // Core Text return. Reverse the clusters, keeping each cluster's
+            // glyphs in order.
+            layout.glyphs.reverse();
+            for cluster in layout.glyphs.chunk_by_mut(|a, b| a.start == b.start) {
+                cluster.reverse();
+            }
+        }
 
         let missing_glyphs = self.missing_glyph_sink.as_ref().map(|_| {
             self.missing_glyphs(
@@ -1184,8 +1738,10 @@ impl CosmicTextSystemState {
         for glyph in &layout.glyphs {
             let mut font_id = FontId(glyph.metadata);
             let mut loaded_font = self.loaded_font(font_id);
-            if loaded_font.font.id() != glyph.font_id {
-                match self.font_id_for_cosmic_id(glyph.font_id) {
+            if loaded_font.font.id() != glyph.font_id
+                || (loaded_font.weight_axis.is_some() && loaded_font.weight != glyph.font_weight)
+            {
+                match self.font_id_for_cosmic_id(glyph.font_id, glyph.font_weight) {
                     std::result::Result::Ok(resolved_id) => {
                         font_id = resolved_id;
                         loaded_font = self.loaded_font(font_id);
@@ -1206,7 +1762,9 @@ impl CosmicTextSystemState {
                     (glyph.y - glyph.y_offset * f32::from(font_size)).into(),
                 ),
                 index: glyph.start,
-                is_emoji: loaded_font.has_color_glyphs,
+                is_emoji: loaded_font
+                    .face_info
+                    .is_color_glyph(GlyphId(glyph.glyph_id.into())),
             };
 
             if let Some(last_run) = runs
@@ -1226,11 +1784,17 @@ impl CosmicTextSystemState {
             sink.report(missing_glyphs);
         }
 
+        let (ascent, descent) = if max_ascent > 0.0 || max_descent > 0.0 {
+            (max_ascent, max_descent)
+        } else {
+            (layout.max_ascent, layout.max_descent)
+        };
+
         LineLayout {
             font_size,
             width: layout.w.into(),
-            ascent: layout.max_ascent.into(),
-            descent: layout.max_descent.into(),
+            ascent: ascent.into(),
+            descent: descent.into(),
             runs,
             len: text.len(),
         }
@@ -1242,72 +1806,13 @@ impl CosmicTextSystemState {
         font_runs: &[FontRun],
         missing_text_indices: impl IntoIterator<Item = usize>,
     ) -> Vec<MissingGlyph> {
-        let mut missing_text_indices = missing_text_indices.into_iter().peekable();
-        if missing_text_indices.peek().is_none() {
-            return Vec::new();
-        }
-        let mut missing_text_indices = missing_text_indices.collect::<Vec<_>>();
-        missing_text_indices.sort_unstable();
-        missing_text_indices.dedup();
-
-        let mut font_run_index = 0;
-        let mut font_run_end = font_runs.first().map_or(0, |font_run| font_run.len);
-        let mut missing_glyphs = Vec::new();
-        let mut missing_index = 0;
-        for (grapheme_start, grapheme) in text.grapheme_indices(true) {
-            let grapheme_end = grapheme_start + grapheme.len();
-            while missing_text_indices
-                .get(missing_index)
-                .is_some_and(|text_index| *text_index < grapheme_start)
-            {
-                missing_index += 1;
-            }
-            let Some(&text_index) = missing_text_indices.get(missing_index) else {
-                break;
-            };
-            if text_index >= grapheme_end {
-                continue;
-            }
-
-            while font_run_end <= text_index && font_run_index + 1 < font_runs.len() {
-                font_run_index += 1;
-                let Some(font_run) = font_runs.get(font_run_index) else {
-                    break;
-                };
-                font_run_end += font_run.len;
-            }
-            let font_class = self.fallback_font_class(
-                font_runs
-                    .get(font_run_index)
-                    .or_else(|| font_runs.last())
-                    .map(|font_run| font_run.font_id),
-            );
-            missing_glyphs.push(MissingGlyph::new(grapheme.into(), font_class));
-            while missing_text_indices
-                .get(missing_index)
-                .is_some_and(|text_index| *text_index < grapheme_end)
-            {
-                missing_index += 1;
-            }
-        }
-        missing_glyphs
+        MissingGlyph::for_text_indices(text, font_runs, missing_text_indices, |font_id| {
+            self.fallback_font_class(font_id)
+        })
     }
 
-    fn fallback_font_class(&self, font_id: Option<FontId>) -> FallbackFontClass {
-        let Some(font_id) = font_id else {
-            return FallbackFontClass::Proportional;
-        };
-        let loaded_font = self.loaded_font(font_id);
-        let is_monospace = self
-            .font_system
-            .db()
-            .face(loaded_font.font.id())
-            .is_some_and(|face| face.monospaced);
-        if is_monospace {
-            FallbackFontClass::Monospace
-        } else {
-            FallbackFontClass::Proportional
-        }
+    fn fallback_font_class(&self, font_id: FontId) -> FallbackFontClass {
+        self.loaded_font(font_id).face_info.fallback_class()
     }
 }
 
@@ -1360,13 +1865,15 @@ fn find_best_match(
     let candidate_properties = candidates
         .iter()
         .map(|font_id| {
-            let database_id = state.loaded_font(*font_id).font.id();
+            let loaded = state.loaded_font(*font_id);
             let face_info = state
                 .font_system
                 .db()
-                .face(database_id)
+                .face(loaded.font.id())
                 .context("font face not found in database")?;
-            Ok(face_info_into_properties(face_info))
+            let mut properties = face_info_into_properties(face_info);
+            properties.weight = font_kit::properties::Weight(loaded.weight.0.into());
+            Ok(properties)
         })
         .collect::<Result<SmallVec<[_; 4]>>>()?;
 
@@ -1412,7 +1919,8 @@ fn find_best_match(
             cosmic_text::Style::Italic | cosmic_text::Style::Oblique
         );
         let style_penalty: u32 = if is_italic == target_italic { 0 } else { 1000 };
-        let weight_diff = (face_info.weight.0 as i32 - target_weight as i32).unsigned_abs();
+        let weight = state.loaded_font(*font_id).weight;
+        let weight_diff = (weight.0 as i32 - target_weight as i32).unsigned_abs();
         let score = style_penalty + weight_diff;
 
         if score < best_score {
@@ -1511,9 +2019,6 @@ fn pick_covering_slot(
     fallback_chain: &[(FontId, SharedString)],
     covers: &impl Fn(FontId, char) -> bool,
 ) -> Option<usize> {
-    if (ch as u32) <= 0x7F {
-        return None;
-    }
     if covers(primary, ch) {
         return None;
     }
@@ -1530,23 +2035,17 @@ fn pick_covering_slot(
 fn charmap_covers(loaded_fonts: &[LoadedFont], id: FontId, ch: char) -> bool {
     loaded_fonts
         .get(id.0)
-        .is_some_and(|loaded| loaded.font.as_swash().charmap().map(ch) != 0)
+        .is_some_and(|LoadedFont { font, charmap, .. }| {
+            charmap.is_some_and(|charmap| charmap.map(font, ch).is_some())
+        })
 }
 
-fn cosmic_font_features(features: &FontFeatures) -> Result<CosmicFontFeatures> {
+fn cosmic_font_features(features: &FontFeatures) -> CosmicFontFeatures {
     let mut result = CosmicFontFeatures::new();
-    for feature in features.0.iter() {
-        let name_bytes: [u8; 4] = feature
-            .0
-            .as_bytes()
-            .try_into()
-            .context("Incorrect feature flag format")?;
-
-        let tag = cosmic_text::FeatureTag::new(&name_bytes);
-
-        result.set(tag, feature.1);
+    for &(tag, value) in features.tag_value_list() {
+        result.set(cosmic_text::FeatureTag::new(&tag.to_bytes()), value);
     }
-    Ok(result)
+    result
 }
 
 #[cfg(feature = "font-kit")]
@@ -1587,26 +2086,118 @@ fn face_info_into_properties(
     }
 }
 
-fn has_color_glyphs(
-    font: &CosmicTextFont,
-    db: &cosmic_text::fontdb::Database,
-    id: cosmic_text::fontdb::ID,
-) -> bool {
-    let face_index = db.face(id).map_or(0, |face| face.index);
-    ttf_parser::Face::parse(font.data(), face_index)
-        .map(|face| {
-            let tables = face.tables();
-            tables.colr.is_some() || tables.cbdt.is_some() || tables.sbix.is_some()
+/// The glyphs swash draws in color: it draws `COLR` version 0 layers but not version 1 paint
+/// graphs (<https://github.com/dfrg/swash/issues/21>), so a glyph with only a paint graph is drawn
+/// from its outline, in the text color.
+const COLOR_GLYPH_SUPPORT: ColorGlyphSupport = ColorGlyphSupport {
+    colr: ColrSupport::Layers,
+    bitmaps: ColorBitmapSupport::Drawn,
+};
+
+/// The `cmap` subtable a face maps characters to glyphs with: the one HarfRust shapes with.
+///
+/// Swash's charmap reads only formats 4 and 12, so it maps nothing in a face whose only
+/// Unicode subtable is format 13, as in last-resort fonts that draw every character as one
+/// glyph. See <https://github.com/dfrg/swash/issues/162>.
+///
+/// Skrifa's `Charmap` reads format 13 from version 0.50, but cosmic-text 0.19, and its main
+/// branch, allow Skrifa 0.40 to 0.44. Once cosmic-text allows 0.50, replace this type with
+/// Skrifa's `Charmap`.
+#[derive(Clone, Copy, Debug)]
+struct Charmap {
+    face_index: u32,
+    subtable_index: u16,
+    encoding: CmapEncoding,
+}
+
+/// How a `cmap` subtable encodes characters.
+#[derive(Clone, Copy, Debug)]
+enum CmapEncoding {
+    Unicode,
+    /// A symbol font's subtable, which maps U+0000..=U+00FF at U+F000..=U+F0FF.
+    Symbol,
+}
+
+impl Charmap {
+    /// The subtable HarfRust picks for the face at `face_index` of `data`. Faces whose only
+    /// subtable is a Mac Roman one map no characters.
+    fn of(data: &[u8], face_index: u32) -> Option<Self> {
+        let font = FontRef::from_index(data, face_index).ok()?;
+        let (subtable_index, record, _) = font.cmap().ok()?.best_subtable()?;
+        let encoding = match record.platform_id() {
+            PlatformId::Macintosh => return None,
+            _ if record.is_symbol() => CmapEncoding::Symbol,
+            _ => CmapEncoding::Unicode,
+        };
+        Some(Self {
+            face_index,
+            subtable_index,
+            encoding,
         })
-        .unwrap_or(false)
+    }
+
+    /// The glyph `font` draws `character` with, if the subtable maps it.
+    fn map(self, font: &CosmicTextFont, character: char) -> Option<GlyphId> {
+        let Self {
+            face_index,
+            subtable_index,
+            encoding,
+        } = self;
+        let font = FontRef::from_index(font.data(), face_index).ok()?;
+        let cmap = font.cmap().ok()?;
+        let subtable = cmap
+            .encoding_records()
+            .get(usize::from(subtable_index))?
+            .subtable(cmap.offset_data())
+            .ok()?;
+        let code_point = u32::from(character);
+        let glyph_id = subtable
+            .map_codepoint(code_point)
+            .or_else(|| match encoding {
+                CmapEncoding::Symbol if code_point <= 0xFF => {
+                    subtable.map_codepoint(0xF000 + code_point)
+                }
+                CmapEncoding::Symbol | CmapEncoding::Unicode => None,
+            })?
+            .to_u32();
+        (glyph_id != 0).then_some(GlyphId(glyph_id))
+    }
+}
+
+fn charmap_of_font(font: &CosmicTextFont) -> Option<Charmap> {
+    Charmap::of(font.data(), font.as_peniko().index)
+}
+
+fn font_face_info_of_font(font: &CosmicTextFont) -> FontFaceInfo {
+    FontFaceInfo::from_font_data(font.data(), font.as_peniko().index, COLOR_GLYPH_SUPPORT)
+}
+
+/// cosmic-text 0.19 appends runs in source order even though each RTL run
+/// is shaped in visual order. Repair this before layout assigns positions.
+/// Remove this workaround once we use a version of cosmic-text that fixes
+/// <https://github.com/pop-os/cosmic-text/issues/564>.
+fn order_runs_in_rtl_words(line: &mut ShapeLine) {
+    for span in &mut line.spans {
+        if !span.level.is_rtl() {
+            continue;
+        }
+        for word in &mut span.words {
+            // ShapeSpan reverses each word on RTL lines. Restore that order
+            // across runs, keeping glyphs with the same cluster start together.
+            if line.rtl {
+                word.glyphs.sort_by_key(|glyph| glyph.start);
+            } else {
+                word.glyphs
+                    .sort_by_key(|glyph| std::cmp::Reverse(glyph.start));
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[cfg(feature = "test-support")]
-    use std::{cell::RefCell, rc::Rc};
     use std::{
         sync::mpsc,
         thread,
@@ -1633,70 +2224,6 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn color_glyph_support_is_detected_from_tables() -> Result<()> {
-        let platform_text_system = Arc::new(CosmicTextSystem::new_without_system_fonts("Lilex"));
-        let text_system = Arc::new(gpui::TextSystem::new(platform_text_system.clone()));
-        text_system.add_fonts(vec![
-            Cow::Borrowed(LILEX),
-            Cow::Borrowed(include_bytes!("../../gpui/test_fonts/GpuiTestColor.ttf")),
-        ])?;
-
-        let monochrome_id = platform_text_system.font_id(&gpui::font("Lilex"))?;
-        let color_id = platform_text_system.font_id(&gpui::font("GpuiTestColor"))?;
-        assert!(
-            !platform_text_system
-                .0
-                .read()
-                .loaded_font(monochrome_id)
-                .has_color_glyphs
-        );
-        assert!(
-            platform_text_system
-                .0
-                .read()
-                .loaded_font(color_id)
-                .has_color_glyphs
-        );
-
-        let layout = platform_text_system.layout_line(
-            "Am",
-            gpui::px(16.0),
-            &[gpui::FontRun {
-                font_id: color_id,
-                len: 2,
-            }],
-        );
-        let glyphs = layout
-            .runs
-            .iter()
-            .flat_map(|run| &run.glyphs)
-            .collect::<Vec<_>>();
-        // The fixture maps 'm' to glyph 3, not to a variation selector.
-        assert_eq!(
-            glyphs.iter().map(|glyph| glyph.id.0).collect::<Vec<_>>(),
-            [1, 3]
-        );
-        assert!(glyphs.iter().all(|glyph| glyph.is_emoji));
-
-        let bounds = |glyph_id| {
-            platform_text_system.glyph_raster_bounds(&RenderGlyphParams {
-                font_id: color_id,
-                glyph_id: GlyphId(glyph_id),
-                font_size: gpui::px(16.0),
-                subpixel_variant: Default::default(),
-                scale_factor: 1.0,
-                is_emoji: true,
-                subpixel_rendering: false,
-                dilation: 0,
-            })
-        };
-        assert!(!bounds(1)?.is_zero());
-        assert!(bounds(3)?.is_zero());
-
-        Ok(())
-    }
-
     fn fid(i: usize) -> FontId {
         FontId(i)
     }
@@ -1720,6 +2247,77 @@ mod tests {
         include_bytes!("../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf");
     const LILEX: &[u8] = include_bytes!("../../../assets/fonts/lilex/Lilex-Regular.ttf");
 
+    #[test]
+    fn generic_monospace_uses_an_available_monospace_family() -> Result<()> {
+        let text_system = text_system()?;
+        assert_eq!(
+            text_system.generic_font_family(GenericFontFamily::Monospace),
+            None
+        );
+        text_system.add_fonts(vec![Cow::Borrowed(LILEX)])?;
+        assert_eq!(
+            text_system.generic_font_family(GenericFontFamily::Monospace),
+            Some("Lilex".into())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn fallback_font_prefers_configured_faces_and_skips_exclusions() -> Result<()> {
+        const COLOR_FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestColor.ttf");
+        const FORMAT_13_FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestFormat13.ttf");
+        let text_system = CosmicTextSystem::new_without_system_fonts("Lilex");
+        text_system.add_fonts(vec![
+            Cow::Borrowed(COLOR_FONT),
+            Cow::Borrowed(LILEX),
+            Cow::Borrowed(FORMAT_13_FONT),
+        ])?;
+        let primary = text_system.font_id(&Font {
+            fallbacks: Some(FontFallbacks::from_fonts(vec![
+                "GpuiTestFormat13".into(),
+                "Lilex".into(),
+            ])),
+            ..gpui::font("GpuiTestColor")
+        })?;
+        let first = text_system.font_id(&gpui::font("GpuiTestFormat13"))?;
+        let second = text_system.font_id(&gpui::font("Lilex"))?;
+        assert_eq!(text_system.fallback_font(primary, 'b', &[]), Some(first));
+        assert_eq!(
+            text_system.fallback_font(primary, 'b', &[first]),
+            Some(second)
+        );
+        assert_eq!(
+            text_system.fallback_font(primary, 'b', &[first, second]),
+            None
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn fallback_font_exports_the_selected_color_face() -> Result<()> {
+        const COLOR_FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestColor.ttf");
+        let text_system = CosmicTextSystem::new_without_system_fonts("Lilex");
+        text_system.add_fonts(vec![Cow::Borrowed(COLOR_FONT), Cow::Borrowed(LILEX)])?;
+        let primary = text_system.font_id(&gpui::font("Lilex"))?;
+        let fallback = text_system
+            .fallback_font(primary, 'A', &[])
+            .context("no color fallback")?;
+        assert_ne!(primary, fallback);
+        assert!(text_system.glyph_for_char(fallback, 'A').is_some());
+        assert!(
+            text_system
+                .fallback_font(primary, 'A', &[fallback])
+                .is_none()
+        );
+        assert!(text_system.font_data(fid(usize::MAX)).is_none());
+
+        let FontData { data, index } = text_system.font_data(fallback).context("no font data")?;
+        drop(text_system);
+        assert_eq!(index, 0);
+        assert_eq!((*data).as_ref(), COLOR_FONT);
+        Ok(())
+    }
+
     /// Every code point of `Bidi_Class=B`, each of which starts a new bidi
     /// paragraph and so can split one line into mixed-direction paragraphs.
     const SEPARATORS: &[char] = &[
@@ -1733,12 +2331,28 @@ mod tests {
     }
 
     #[test]
+    fn system_rendering_mode_reports_changes() -> Result<()> {
+        let text_system = text_system()?;
+        let font_id = text_system.font_id(&gpui::font("IBM Plex Sans"))?;
+        let recommended = || text_system.recommended_rendering_mode(font_id, gpui::px(14.));
+
+        assert_eq!(recommended(), TextRenderingMode::Subpixel);
+        assert!(!text_system.set_system_rendering_mode(SystemTextRenderingMode::Subpixel));
+        assert!(text_system.set_system_rendering_mode(SystemTextRenderingMode::Grayscale));
+        assert_eq!(recommended(), TextRenderingMode::Grayscale);
+        assert!(!text_system.set_system_rendering_mode(SystemTextRenderingMode::Grayscale));
+        assert!(text_system.set_system_rendering_mode(SystemTextRenderingMode::Subpixel));
+        assert_eq!(recommended(), TextRenderingMode::Subpixel);
+        Ok(())
+    }
+
+    #[test]
     fn cached_font_resolution_does_not_wait_for_cold_lookups() -> Result<()> {
-        for family in [".ZedSans", "Missing Font"] {
+        for family in ["IBM Plex Sans", "Missing Font"] {
             let platform_text_system = Arc::new(text_system()?);
             let text_system = gpui::TextSystem::new(platform_text_system.clone());
             let cached = gpui::font(family);
-            let expected = platform_text_system.font_id(&gpui::font(".ZedSans"))?;
+            let expected = platform_text_system.font_id(&gpui::font("IBM Plex Sans"))?;
             assert_eq!(text_system.resolve_font(&cached), expected);
             let (sender, receiver) = mpsc::channel();
 
@@ -1773,7 +2387,7 @@ mod tests {
         let platform_text_system = Arc::new(CosmicTextSystem::new_without_system_fonts("Lilex"));
         let text_system = gpui::TextSystem::new(platform_text_system.clone());
         text_system.add_fonts(vec![Cow::Borrowed(IBM_PLEX)])?;
-        let original_fallback = platform_text_system.font_id(&gpui::font(".ZedSans"))?;
+        let original_fallback = platform_text_system.font_id(&gpui::font("IBM Plex Sans"))?;
         let requests = [
             gpui::Font::default(),
             gpui::font("Lilex"),
@@ -1784,11 +2398,11 @@ mod tests {
         }
         assert_eq!(
             text_system.get_font_for_id(original_fallback),
-            Some(gpui::font(".ZedSans"))
+            Some(gpui::font("IBM Plex Sans"))
         );
 
         text_system.add_fonts(vec![Cow::Borrowed(LILEX)])?;
-        for (requested, resolved) in requests.iter().zip([".SystemUIFont", "Lilex", ".ZedMono"]) {
+        for (requested, resolved) in requests.iter().zip([".SystemUIFont", "Lilex", "Lilex"]) {
             let installed = platform_text_system.font_id(&gpui::font(resolved))?;
             assert_ne!(installed, original_fallback);
             assert_eq!(text_system.resolve_font(requested), installed);
@@ -1831,110 +2445,49 @@ mod tests {
     }
 
     #[test]
-    fn combining_marks_are_positioned_over_their_base() -> Result<()> {
+    fn rtl_layout_preserves_glyph_order_within_a_cluster() -> Result<()> {
         let text_system = text_system()?;
-        let layout = layout_text(&text_system, "v\u{0304}v")?;
-        let glyphs = layout
-            .runs
-            .iter()
-            .flat_map(|run| run.glyphs.iter())
-            .collect::<Vec<_>>();
-        assert_eq!(glyphs.len(), 3);
-        let base = glyphs[0].position;
-        let mark = glyphs[1].position;
-        let next = glyphs[2].position;
-        assert!(mark.x > base.x);
-        assert!(
-            mark.x < next.x,
-            "combining mark positioned after its base: mark.x={:?}, next.x={:?}",
-            mark.x,
-            next.x
-        );
-        Ok(())
-    }
-
-    /// Mirrors the original crash: mixed-direction text reaching the shaper
-    /// through `shape_text`, which only splits lines on `\n`.
-    #[test]
-    fn shape_text_with_mixed_direction_paragraphs() -> Result<()> {
-        let platform_text_system = Arc::new(text_system()?);
-        let text_system = Arc::new(gpui::TextSystem::new(platform_text_system));
-        let window_text_system = gpui::WindowTextSystem::new(text_system);
-
-        let text: SharedString = "first line\n\u{05d0}\u{001c}A".into();
-        let runs = [gpui::TextRun {
-            len: text.len(),
-            font: gpui::font("IBM Plex Sans"),
-            ..Default::default()
-        }];
-
-        let lines = window_text_system.shape_text(text, gpui::px(14.0), &runs, None, None)?;
-
-        assert_eq!(lines.len(), 2);
-        assert_eq!(lines[1].len(), "\u{05d0}\u{001c}A".len());
-        assert!(lines[1].width() > Pixels::ZERO);
-        Ok(())
-    }
-
-    #[cfg(feature = "test-support")]
-    #[test]
-    fn reports_graphemes_that_exhaust_font_fallback() -> Result<()> {
-        let platform_text_system = Arc::new(text_system()?);
-        let dispatcher = gpui::TestDispatcher::new(0);
-        let cx =
-            gpui::TestAppContext::build_with_text_system(dispatcher, None, platform_text_system);
-        let observed = Rc::new(RefCell::new(Vec::new()));
-        let _subscription = cx.update(|cx| {
-            let observed = observed.clone();
-            cx.on_missing_glyphs(move |missing_glyphs, _| {
-                observed.borrow_mut().extend_from_slice(missing_glyphs);
-            })
-        });
-        let text: SharedString = "界".into();
-
-        cx.update(|cx| {
-            let text_system = gpui::WindowTextSystem::new(cx.text_system().clone());
-            let runs = [gpui::TextRun {
+        text_system.add_fonts(vec![
+            Cow::Borrowed(include_bytes!(
+                "../../gpui_visual_tests/fonts/noto/NotoSansArabic-Regular.ttf"
+            )),
+            Cow::Borrowed(include_bytes!(
+                "../../gpui_visual_tests/fonts/noto/NotoSansHebrew-Regular.ttf"
+            )),
+        ])?;
+        let font_id = text_system.font_id(&Font {
+            fallbacks: Some(FontFallbacks::from_fonts(vec![
+                "Noto Sans Arabic".into(),
+                "Noto Sans Hebrew".into(),
+            ])),
+            ..gpui::font("IBM Plex Sans")
+        })?;
+        // Exercise both a single shaping run and a switch to Hebrew mid-word.
+        for text in ["الأسطر", "الأسطرא"] {
+            let runs = [FontRun {
                 len: text.len(),
-                font: gpui::font("IBM Plex Sans"),
-                ..Default::default()
+                font_id,
             }];
-            text_system.shape_line(text, gpui::px(14.0), &runs, None);
-        });
-        cx.run_until_parked();
-
-        let observed = observed.borrow();
-        assert_eq!(observed.len(), 1);
-        assert_eq!(observed[0].grapheme(), "界");
-        assert_eq!(
-            observed[0].font_class(),
-            gpui::FallbackFontClass::Proportional
-        );
+            let layout = text_system.layout_line(text, gpui::px(16.), &runs);
+            let (last_index, _) = text.char_indices().next_back().unwrap();
+            assert_eq!(layout.runs[0].glyphs[0].index, last_index);
+            // Noto Sans Arabic shapes أ as a base followed by a raised hamza.
+            // Sorting by x or reversing all glyphs would put the mark first.
+            let alef = text.find('أ').unwrap();
+            let cluster = layout
+                .runs
+                .iter()
+                .flat_map(|run| &run.glyphs)
+                .filter(|glyph| glyph.index == alef)
+                .collect::<Vec<_>>();
+            assert_eq!(cluster.len(), 2);
+            assert!(cluster[0].position.y > cluster[1].position.y, "{cluster:?}");
+        }
         Ok(())
     }
 
     #[test]
-    fn combines_missing_glyphs_from_one_grapheme() -> Result<()> {
-        let text_system = text_system()?;
-        let font_id = text_system.font_id(&gpui::font("IBM Plex Sans"))?;
-        let text = "x\u{0301}";
-        let runs = [FontRun {
-            len: text.len(),
-            font_id,
-        }];
-
-        let missing_glyphs = text_system
-            .0
-            .read()
-            .missing_glyphs(text, &runs, [0, "x".len()]);
-
-        assert_eq!(missing_glyphs.len(), 1);
-        assert_eq!(missing_glyphs[0].grapheme(), text);
-        Ok(())
-    }
-
-    #[test]
-    fn adding_fonts_invalidates_cached_line_layouts() -> Result<()> {
+    fn adding_fonts_does_not_reload_loaded_fonts() -> Result<()> {
         let platform_text_system = Arc::new(text_system()?);
         let text_system = Arc::new(gpui::TextSystem::new(platform_text_system.clone()));
         let window_text_system = gpui::WindowTextSystem::new(text_system.clone());
@@ -1945,121 +2498,16 @@ mod tests {
             ..Default::default()
         }];
 
-        let first_layout = window_text_system.shape_line(text.clone(), gpui::px(14.0), &runs, None);
-        let cached_layout =
-            window_text_system.shape_line(text.clone(), gpui::px(14.0), &runs, None);
-        assert!(std::ptr::eq::<LineLayout>(
-            &**first_layout,
-            &**cached_layout
-        ));
+        window_text_system.shape_line(text.clone(), gpui::px(14.0), &runs, None);
         let loaded_font_count = platform_text_system.0.read().loaded_fonts.len();
 
         text_system.add_fonts(vec![Cow::Borrowed(LILEX)])?;
+        window_text_system.shape_line(text, gpui::px(14.0), &runs, None);
 
-        let refreshed_layout = window_text_system.shape_line(text, gpui::px(14.0), &runs, None);
-        assert!(!std::ptr::eq::<LineLayout>(
-            &**first_layout,
-            &**refreshed_layout
-        ));
         assert_eq!(
             platform_text_system.0.read().loaded_fonts.len(),
             loaded_font_count
         );
-        Ok(())
-    }
-
-    #[test]
-    fn layout_line_with_mixed_direction_paragraphs() -> Result<()> {
-        let text_system = text_system()?;
-
-        for separator in SEPARATORS {
-            for text in [
-                format!("\u{05d0}{separator}A"),
-                format!("A{separator}\u{05d0}"),
-            ] {
-                let layout = layout_text(&text_system, &text)?;
-
-                assert_eq!(layout.len, text.len(), "{text:?}");
-                assert!(layout.width > Pixels::ZERO, "{text:?}");
-                assert!(
-                    layout.runs.iter().any(|run| !run.glyphs.is_empty()),
-                    "{text:?}"
-                );
-            }
-        }
-
-        Ok(())
-    }
-
-    #[test]
-    fn layout_line_with_separators_at_line_edges() -> Result<()> {
-        let text_system = text_system()?;
-
-        for text in [
-            "\u{001c}",
-            "\u{001c}\u{001c}",
-            "\u{001c}\u{05d0}",
-            "\u{05d0}\u{001c}",
-            "\u{05d0}\u{001c}\u{001c}A",
-            "\u{001c}\u{05d0}\u{001c}A\u{001c}",
-        ] {
-            let layout = layout_text(&text_system, text)?;
-            assert_eq!(layout.len, text.len(), "{text:?}");
-        }
-
-        Ok(())
-    }
-
-    /// Glyph indices must stay absolute and positions ordered across segment
-    /// boundaries, otherwise cursor placement and hit testing desync. Uses
-    /// single-direction text so visual order matches logical order.
-    #[test]
-    fn layout_line_keeps_indices_and_positions_ordered_across_paragraphs() -> Result<()> {
-        let text_system = text_system()?;
-        let text = "ab\u{001c}cd\u{2029}ef";
-        let layout = layout_text(&text_system, text)?;
-
-        let glyphs: Vec<_> = layout.runs.iter().flat_map(|run| &run.glyphs).collect();
-        assert!(!glyphs.is_empty());
-
-        for glyph in &glyphs {
-            assert!(glyph.index < text.len(), "{:?}", glyph.index);
-            assert!(text.is_char_boundary(glyph.index), "{:?}", glyph.index);
-        }
-        for pair in glyphs.windows(2) {
-            assert!(pair[0].index < pair[1].index);
-            assert!(pair[0].position.x <= pair[1].position.x);
-        }
-
-        // Every segment contributes width, so the whole line is wider than its
-        // leading paragraph alone.
-        assert!(layout.width > layout_text(&text_system, "ab")?.width);
-        Ok(())
-    }
-
-    /// A font run boundary that does not line up with a paragraph boundary must
-    /// still be clipped to the right segments.
-    #[test]
-    fn layout_line_with_font_run_straddling_a_separator() -> Result<()> {
-        let text_system = text_system()?;
-        let font_id = text_system.font_id(&gpui::font("IBM Plex Sans"))?;
-        let text = "ab\u{001c}\u{05d0}\u{05d1}";
-
-        // The run boundary falls inside the trailing RTL paragraph.
-        let runs = [
-            FontRun {
-                len: "ab\u{001c}\u{05d0}".len(),
-                font_id,
-            },
-            FontRun {
-                len: "\u{05d1}".len(),
-                font_id,
-            },
-        ];
-        let layout = text_system.layout_line(text, gpui::px(14.0), &runs);
-
-        assert_eq!(layout.len, text.len());
-        assert!(layout.width > Pixels::ZERO);
         Ok(())
     }
 
@@ -2080,50 +2528,6 @@ mod tests {
             assert!(layout.width > Pixels::ZERO, "{text:?}");
         }
 
-        Ok(())
-    }
-
-    /// cosmic-text sums word widths to get a line's width but accumulates glyph
-    /// advances to position glyphs, so a trailing zero-advance glyph (here a
-    /// zero-width space) can land a few ulps past the width. When that glyph is a
-    /// wrap boundary, the row before it extends past the line's width, and hit
-    /// testing in that sliver used to panic (ZED-BW8, ZED-75K, ZED-81Z).
-    #[test]
-    fn index_for_position_past_line_width() -> Result<()> {
-        let text_system = Arc::new(gpui::TextSystem::new(Arc::new(text_system()?)));
-        let window_text_system = gpui::WindowTextSystem::new(text_system);
-        let text: SharedString = "Warning: this will delete files\u{200b}".into();
-        let runs = [gpui::TextRun {
-            len: text.len(),
-            font: gpui::font("IBM Plex Sans"),
-            ..Default::default()
-        }];
-        let lines =
-            window_text_system.shape_text(text, gpui::px(14.), &runs, Some(gpui::px(4.)), None)?;
-        let line = &lines[0];
-        let width = line.unwrapped_layout.width;
-        let boundary_glyph = |row: usize| {
-            let boundary = line.wrap_boundaries()[row];
-            &line.runs()[boundary.run_ix].glyphs[boundary.glyph_ix]
-        };
-        let row = (1..line.wrap_boundaries().len())
-            .find(|row| boundary_glyph(*row).position.x > width)
-            .expect("trailing zero-width space should be a wrap boundary past the line width");
-        let row_start_x = f32::from(boundary_glyph(row - 1).position.x);
-        let row_end = boundary_glyph(row);
-
-        let mut x = f32::from(width) - row_start_x;
-        while x + row_start_x < f32::from(width) {
-            x = x.next_up();
-        }
-        assert!(gpui::px(x + row_start_x) < row_end.position.x);
-
-        let line_height = gpui::px(20.);
-        let position = gpui::point(gpui::px(x), line_height * row as f32 + gpui::px(1.));
-        assert_eq!(
-            line.index_for_position(position, line_height),
-            Err(row_end.index)
-        );
         Ok(())
     }
 

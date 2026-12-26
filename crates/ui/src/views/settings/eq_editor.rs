@@ -6,11 +6,8 @@
 use gpui::{
     AnyElement, App, AppContext as _, Context, ElementId, Entity, InteractiveElement as _,
     IntoElement, MouseButton, MouseDownEvent, ParentElement as _, Pixels, Point, Render,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Window,
-    component::input::{InputEvent, InputState},
-    div,
-    prelude::FluentBuilder as _,
-    px,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
+    prelude::FluentBuilder as _, px,
 };
 use overture_system::{
     Config,
@@ -26,6 +23,7 @@ use crate::{
         pointer::{Measured, capture, fraction, measure},
         toast,
     },
+    kit::input::{InputEvent, InputState},
     store::Store,
     theme::{Palette, palette},
 };

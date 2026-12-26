@@ -6,9 +6,7 @@ use std::sync::Arc;
 
 use gpui::{
     App, Entity, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _,
-    component::menu::{PopupMenu, PopupMenuItem},
-    div, px,
+    StatefulInteractiveElement as _, Styled as _, div, px,
 };
 use overture_library::{
     Library, PlaylistSummary, StoredSmartPlaylist, TrackId, playlist_io::PlaylistFormat,
@@ -16,6 +14,7 @@ use overture_library::{
 
 use crate::{
     assets::{Icon, icon},
+    kit::menu::{PopupMenu, PopupMenuItem},
     nav::{Route, Router},
     store::Store,
     theme::Palette,

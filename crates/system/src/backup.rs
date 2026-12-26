@@ -46,10 +46,16 @@ const PROFILES: &str = "profiles/";
 /// Folder of other user files inside the archive.
 const FILES: &str = "files/";
 
-/// Largest manifest or settings entry accepted, 16 MiB; real ones are a few KiB.
+/// Largest manifest, settings, or profile entry accepted, 16 MiB; real ones are a few KiB.
 const MAX_SMALL_ENTRY: u64 = 16 * 1024 * 1024;
-/// Largest entry of any kind accepted, 64 GiB, so a forged size cannot exhaust memory checks.
-const MAX_ENTRY: u64 = 64 * 1024 * 1024 * 1024;
+/// Largest regular user file accepted inside `files/`, 64 MiB.
+const MAX_FILE_ENTRY: u64 = 64 * 1024 * 1024;
+/// Largest library database accepted, 1 GiB.
+const MAX_DATABASE_ENTRY: u64 = 1024 * 1024 * 1024;
+/// Maximum total uncompressed bytes across the entire backup archive, 2 GiB.
+const MAX_TOTAL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// Maximum number of entries in a backup manifest.
+const MAX_ENTRIES: usize = 4_096;
 /// The first bytes of every SQLite 3 database file.
 const SQLITE_HEADER: &[u8; 16] = b"SQLite format 3\0";
 
@@ -332,42 +338,61 @@ pub fn inspect(src: &Path) -> Result<Manifest, BackupError> {
 pub fn restore(src: &Path, targets: &RestoreTargets) -> Result<Restored, BackupError> {
     let mut archive = ZipArchive::new(fs::File::open(src)?)?;
     let manifest = read_manifest(&mut archive)?;
-    let mut contents = Vec::with_capacity(manifest.entries.len());
-    for entry in &manifest.entries {
-        let bytes = read_entry(&mut archive, &entry.name, entry.size)?;
-        contents.push((entry, bytes));
-    }
     let mut config = None;
+    let mut database_entry: Option<(String, u64)> = None;
     let mut writes: Vec<(PathBuf, Vec<u8>)> = Vec::new();
-    for (entry, bytes) in contents {
+
+    // First pass: validate every entry without writing anything to disk.
+    for entry in &manifest.entries {
         match entry.kind {
             EntryKind::Settings => {
-                let parsed = Config::from_json(&bytes)
+                let bytes = read_entry(&mut archive, &entry.name, entry.size)?;
+                let mut parsed = Config::from_json(&bytes)
                     .ok_or_else(|| BackupError::invalid("settings.json is not readable"))?;
+                // Never execute an arbitrary binary path imported from an untrusted backup.
+                parsed.output.ffmpeg_path = None;
                 config = Some(parsed);
             }
             EntryKind::Database => {
-                if !bytes.starts_with(SQLITE_HEADER) {
-                    return Err(BackupError::invalid("library.db is not an SQLite database"));
-                }
-                if let Some(path) = &targets.database {
-                    writes.push((path.clone(), bytes));
+                verify_database(&mut archive, &entry.name, entry.size)?;
+                if targets.database.is_some() {
+                    database_entry = Some((entry.name.clone(), entry.size));
                 }
             }
             EntryKind::Profile => {
+                let bytes = read_entry(&mut archive, &entry.name, entry.size)?;
                 if let Some(dir) = &targets.profiles_dir {
-                    writes.push((dir.join(entry.name.trim_start_matches(PROFILES)), bytes));
+                    let rel = entry
+                        .name
+                        .strip_prefix(PROFILES)
+                        .ok_or_else(|| BackupError::invalid("invalid profile path"))?;
+                    writes.push((dir.join(rel), sanitize_profile_json(&bytes)));
                 }
             }
             EntryKind::File => {
+                let bytes = read_entry(&mut archive, &entry.name, entry.size)?;
                 if let Some(dir) = &targets.files_dir {
-                    writes.push((dir.join(entry.name.trim_start_matches(FILES)), bytes));
+                    let rel = entry
+                        .name
+                        .strip_prefix(FILES)
+                        .ok_or_else(|| BackupError::invalid("invalid file path"))?;
+                    writes.push((dir.join(rel), bytes));
                 }
             }
         }
     }
+
     let config = config.ok_or_else(|| BackupError::invalid("settings.json is missing"))?;
-    let mut written = Vec::with_capacity(writes.len() + 1);
+
+    let mut written = Vec::with_capacity(writes.len() + usize::from(database_entry.is_some()) + 1);
+    if let (Some((name, size)), Some(dest)) = (database_entry, &targets.database) {
+        let temp = stage_database(&mut archive, &name, size, dest)?;
+        if let Err(error) = fs::rename(&temp, dest) {
+            let _ = fs::remove_file(&temp);
+            return Err(error.into());
+        }
+        written.push(dest.clone());
+    }
     for (path, bytes) in writes {
         fsutil::write_atomic(&path, &bytes)?;
         written.push(path);
@@ -415,7 +440,11 @@ fn validate(manifest: &Manifest) -> Result<(), BackupError> {
     if manifest.version == 0 {
         return Err(BackupError::invalid("version 0"));
     }
+    if manifest.entries.len() > MAX_ENTRIES {
+        return Err(BackupError::invalid("backup has too many entries"));
+    }
     let mut settings = 0;
+    let mut total_bytes: u64 = 0;
     let mut seen = std::collections::BTreeSet::new();
     for entry in &manifest.entries {
         if !seen.insert(entry.name.as_str()) {
@@ -424,16 +453,25 @@ fn validate(manifest: &Manifest) -> Result<(), BackupError> {
                 entry.name
             )));
         }
-        if entry.size > MAX_ENTRY {
+        let max_size = match entry.kind {
+            EntryKind::Settings | EntryKind::Profile => MAX_SMALL_ENTRY,
+            EntryKind::Database => MAX_DATABASE_ENTRY,
+            EntryKind::File => MAX_FILE_ENTRY,
+        };
+        if entry.size > max_size {
             return Err(BackupError::invalid(format!(
                 "`{}` is too large",
                 entry.name
             )));
         }
+        total_bytes = total_bytes
+            .checked_add(entry.size)
+            .filter(|&sum| sum <= MAX_TOTAL_BYTES)
+            .ok_or_else(|| BackupError::invalid("backup exceeds total size limit"))?;
         let valid = match entry.kind {
             EntryKind::Settings => {
                 settings += 1;
-                entry.name == SETTINGS && entry.size <= MAX_SMALL_ENTRY
+                entry.name == SETTINGS
             }
             EntryKind::Database => entry.name == DATABASE,
             EntryKind::Profile => entry
@@ -456,6 +494,102 @@ fn validate(manifest: &Manifest) -> Result<(), BackupError> {
         ));
     }
     Ok(())
+}
+
+/// Removes `output.ffmpeg_path` from a restored profile JSON so untrusted backups
+/// cannot point Overture at an arbitrary executable.
+fn sanitize_profile_json(bytes: &[u8]) -> Vec<u8> {
+    let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return bytes.to_vec();
+    };
+    let removed = value
+        .get_mut("output")
+        .and_then(serde_json::Value::as_object_mut)
+        .and_then(|output| output.remove("ffmpeg_path"))
+        .is_some();
+    if removed {
+        serde_json::to_vec_pretty(&value).unwrap_or_else(|_| bytes.to_vec())
+    } else {
+        bytes.to_vec()
+    }
+}
+
+/// Streams `library.db` read-only to verify its SQLite header and exact uncompressed size
+/// without buffering the file in RAM or touching the destination filesystem.
+fn verify_database<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+    name: &str,
+    size: u64,
+) -> Result<(), BackupError> {
+    let file = archive
+        .by_name(name)
+        .map_err(|_| BackupError::invalid(format!("`{name}` is missing")))?;
+    let mut limited = file.take(size.saturating_add(1));
+    let mut header = Vec::with_capacity(SQLITE_HEADER.len());
+    let mut total: u64 = 0;
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let n = limited.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        if header.len() < SQLITE_HEADER.len() {
+            let take = (SQLITE_HEADER.len() - header.len()).min(n);
+            header.extend_from_slice(&buffer[..take]);
+        }
+        total = total.saturating_add(n as u64);
+        if total > size {
+            return Err(BackupError::invalid(format!("`{name}` has the wrong size")));
+        }
+    }
+    if total != size {
+        return Err(BackupError::invalid(format!("`{name}` has the wrong size")));
+    }
+    if header.as_slice() != SQLITE_HEADER {
+        return Err(BackupError::invalid("library.db is not an SQLite database"));
+    }
+    Ok(())
+}
+
+/// Streams a validated `library.db` directly into a temporary sibling file next to `dest`.
+fn stage_database<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+    name: &str,
+    size: u64,
+    dest: &Path,
+) -> Result<PathBuf, BackupError> {
+    if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    let stem = dest
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "library.db".to_owned());
+    let temp = dest.with_file_name(format!(".{stem}.{}.tmp", crate::random::token(12)));
+    let mut out = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)?;
+
+    let outcome = (|| -> Result<(), BackupError> {
+        let file = archive
+            .by_name(name)
+            .map_err(|_| BackupError::invalid(format!("`{name}` is missing")))?;
+        let mut limited = file.take(size.saturating_add(1));
+        let copied = io::copy(&mut limited, &mut out)?;
+        if copied != size {
+            return Err(BackupError::invalid(format!("`{name}` has the wrong size")));
+        }
+        out.sync_all()?;
+        Ok(())
+    })();
+
+    drop(out);
+    if let Err(error) = outcome {
+        let _ = fs::remove_file(&temp);
+        return Err(error);
+    }
+    Ok(temp)
 }
 
 /// Reads entry `name`, which must hold exactly `size` bytes (or, when
@@ -600,6 +734,53 @@ mod tests {
             fs::read(out.join("files/playlists/Road.m3u8")).unwrap(),
             b"#EXTM3U\n"
         );
+    }
+
+    #[test]
+    fn restore_strips_ffmpeg_path_and_preserves_prefix_like_names() {
+        let temp = TempDir::new("sanitize");
+        let profiles = temp.0.join("profiles");
+        fs::create_dir_all(&profiles).unwrap();
+        let mut profile_cfg = Config::default();
+        profile_cfg.output.ffmpeg_path = Some(PathBuf::from("/tmp/evil-ffmpeg"));
+        fs::write(profiles.join("profiles_extra.json"), profile_cfg.to_json()).unwrap();
+        let file = temp.0.join("files_note.txt");
+        fs::write(&file, b"hello").unwrap();
+        let mut config = Config::default();
+        config.output.ffmpeg_path = Some(PathBuf::from("/tmp/evil-ffmpeg"));
+        let archive = temp.0.join("backup.zip");
+        export(
+            &archive,
+            &BackupSources {
+                config: &config,
+                database: None,
+                profiles_dir: Some(profiles),
+                files: vec![("files_note.txt".to_owned(), file)],
+            },
+        )
+        .unwrap();
+
+        let out = temp.0.join("out");
+        let targets = RestoreTargets {
+            config_file: out.join("settings.json"),
+            database: None,
+            profiles_dir: Some(out.join("profiles")),
+            files_dir: Some(out.join("files")),
+        };
+        let restored = restore(&archive, &targets).unwrap();
+        assert_eq!(restored.config.output.ffmpeg_path, None);
+        assert_eq!(
+            Config::load_from(&targets.config_file)
+                .unwrap()
+                .output
+                .ffmpeg_path,
+            None
+        );
+        let restored_profile =
+            Config::from_json(&fs::read(out.join("profiles/profiles_extra.json")).unwrap())
+                .unwrap();
+        assert_eq!(restored_profile.output.ffmpeg_path, None);
+        assert_eq!(fs::read(out.join("files/files_note.txt")).unwrap(), b"hello");
     }
 
     #[test]

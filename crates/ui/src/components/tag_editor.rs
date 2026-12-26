@@ -13,9 +13,7 @@ use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Image, ImageFormat,
     InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _, PathPromptOptions, Render,
     SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _, Subscription,
-    Task, WeakEntity, Window,
-    component::input::{InputEvent, InputState},
-    div, img, px,
+    Task, WeakEntity, Window, div, img, px,
 };
 use overture_library::{
     TrackId, folder_cover,
@@ -29,6 +27,7 @@ use crate::{
         controls::switch,
         dialog::{self, Tone, button, card, close, escape_closes, field},
     },
+    kit::input::{InputEvent, InputState},
     covers::{Quality, track_cover},
     store::Store,
     theme::{Palette, palette},
@@ -607,8 +606,8 @@ fn load_cover_image(path: &std::path::Path) -> Result<NewCover, String> {
         return Err("The image is larger than 16 MB; choose a smaller one.".to_owned());
     }
     let format = match image::guess_format(&bytes) {
-        Ok(image::ImageFormat::Jpeg) => ImageFormat::Jpeg,
-        Ok(image::ImageFormat::Png) => ImageFormat::Png,
+        Ok(image::ImageFormat::Jpeg) => ImageFormat::JPEG,
+        Ok(image::ImageFormat::Png) => ImageFormat::PNG,
         _ => return Err("Choose a JPEG or PNG image.".to_owned()),
     };
     image::ImageReader::new(Cursor::new(&bytes))

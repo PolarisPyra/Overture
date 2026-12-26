@@ -223,16 +223,23 @@ impl Source {
         context: &OpenContext,
     ) -> Result<Self, AudioError> {
         let resolved = http::resolve_stream(url, headers)?;
+        let filtered;
+        let effective_headers: &[(String, String)] = if http::same_origin(url, &resolved.url) {
+            headers
+        } else {
+            filtered = http::strip_sensitive_headers(headers);
+            &filtered
+        };
         if resolved.hls {
             let ffmpeg = context
                 .ffmpeg
                 .as_ref()
                 .ok_or_else(|| AudioError::Decode("HLS streams need ffmpeg".into()))?;
-            return Self::ffmpeg(ffmpeg, &resolved.url, headers, true);
+            return Self::ffmpeg(ffmpeg, &resolved.url, effective_headers, true);
         }
         let url = resolved.url;
         let (remote, content_type) =
-            http::open(&url, headers, cache, Arc::clone(&context.interrupt))?;
+            http::open(&url, effective_headers, cache, Arc::clone(&context.interrupt))?;
         let hint = content_type
             .as_deref()
             .and_then(http::extension_for)
@@ -251,7 +258,7 @@ impl Source {
         match (attempt, &context.ffmpeg) {
             (Ok(source), _) => Ok(source),
             (Err(error), Some(ffmpeg)) => {
-                Self::ffmpeg(ffmpeg, &url, headers, false).map_err(|_| error)
+                Self::ffmpeg(ffmpeg, &url, effective_headers, false).map_err(|_| error)
             }
             (Err(error), None) => Err(error),
         }
@@ -288,7 +295,7 @@ impl Source {
         let info = StreamInfo {
             // ffmpeg counts DSD in bytes per second; report the bit rate.
             sample_rate: if probe.is_dsd() {
-                probe.sample_rate * 8
+                probe.sample_rate.saturating_mul(8)
             } else {
                 probe.sample_rate
             },
@@ -477,10 +484,12 @@ impl SymphoniaDecoder {
             _ if live => None,
             (Some(frames), Some(base), _) => {
                 let time = base.calc_time(frames);
-                Some(Duration::from_secs(time.seconds) + Duration::from_secs_f64(time.frac))
+                Duration::try_from_secs_f64(time.frac)
+                    .ok()
+                    .and_then(|frac| Duration::from_secs(time.seconds).checked_add(frac))
             }
             (Some(frames), None, Some(rate)) if rate > 0 => {
-                Some(Duration::from_secs_f64(frames as f64 / f64::from(rate)))
+                Duration::try_from_secs_f64(frames as f64 / f64::from(rate)).ok()
             }
             _ => None,
         };
@@ -488,7 +497,8 @@ impl SymphoniaDecoder {
             sample_rate: params.sample_rate.unwrap_or(44_100),
             channels: params
                 .channels
-                .map_or(2, |channels| u16::try_from(channels.count()).unwrap_or(2)),
+                .map_or(2, |channels| u16::try_from(channels.count()).unwrap_or(2))
+                .max(1),
             bits_per_sample: params.bits_per_sample,
             codec: registry
                 .get_codec(params.codec)
@@ -551,7 +561,7 @@ impl SymphoniaDecoder {
             };
             let spec = *decoded.spec();
             let channels = spec.channels.count();
-            if channels != usize::from(self.info.channels) {
+            if channels == 0 || channels != usize::from(self.info.channels) {
                 // A stream that changes layout midway (some radio) is remapped by the engine
                 // only at open; skip the odd packet instead of misreading it.
                 continue;

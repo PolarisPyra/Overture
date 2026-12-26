@@ -54,6 +54,14 @@ const ASSET: Option<&str> = if cfg!(all(target_os = "linux", target_arch = "x86_
     None
 };
 
+/// Allowed HTTPS hosts for GitHub release asset downloads.
+const ALLOWED_DOWNLOAD_HOSTS: &[&str] = &[
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "github-releases.githubusercontent.com",
+];
+
 /// A release newer than this build, with this platform's executable.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Release {
@@ -64,7 +72,7 @@ pub struct Release {
     /// Size of the executable in bytes.
     pub size: u64,
     url: String,
-    sha256: Option<String>,
+    sha256: String,
 }
 
 /// Why checking or installing failed.
@@ -123,14 +131,29 @@ pub fn check() -> Result<Option<Release>, UpdateError> {
         .into_iter()
         .find(|asset| asset.name == name)
         .ok_or(UpdateError::Unsupported)?;
+    if !is_valid_download_url(&asset.browser_download_url) {
+        return Err(UpdateError::Network(
+            "release asset URL is not an allowed GitHub host".into(),
+        ));
+    }
+    let sha256 = asset
+        .digest
+        .as_deref()
+        .and_then(|digest| digest.strip_prefix("sha256:"))
+        .map(str::to_ascii_lowercase)
+        .filter(|digest| is_valid_sha256(digest))
+        .ok_or(UpdateError::Checksum)?;
+    let page = if latest.html_url.starts_with("https://github.com/") {
+        latest.html_url
+    } else {
+        RELEASES_URL.to_owned()
+    };
     Ok(Some(Release {
         version,
-        page: latest.html_url,
+        page,
         size: asset.size,
         url: asset.browser_download_url,
-        sha256: asset
-            .digest
-            .and_then(|digest| digest.strip_prefix("sha256:").map(str::to_lowercase)),
+        sha256,
     }))
 }
 
@@ -148,13 +171,17 @@ pub fn install(
     release: &Release,
     mut progress: impl FnMut(u64, u64),
 ) -> Result<PathBuf, UpdateError> {
+    if !is_valid_download_url(&release.url) {
+        return Err(UpdateError::Network(
+            "release asset URL is not an allowed GitHub host".into(),
+        ));
+    }
+    if !is_valid_sha256(&release.sha256) {
+        return Err(UpdateError::Checksum);
+    }
     let exe = running_executable()?;
-    let staged = std::env::temp_dir().join(format!(
-        "overture-update-{}-{}",
-        release.version,
-        std::process::id()
-    ));
-    let result = download(release, &staged, &mut progress).and_then(|()| {
+    let (staged, file) = create_staging_file(&exe)?;
+    let result = download(release, &staged, file, &mut progress).and_then(|()| {
         self_replace::self_replace(&staged)?;
         Ok(())
     });
@@ -162,10 +189,42 @@ pub fn install(
     result.map(|()| exe)
 }
 
+/// Creates a uniquely named, non-existing staging file in a private user-owned folder.
+fn create_staging_file(exe: &Path) -> io::Result<(PathBuf, fs::File)> {
+    let name = format!(".overture-update-{}.tmp", crate::random::token(16));
+    let mut dirs = Vec::with_capacity(2);
+    if let Some(parent) = exe.parent().filter(|p| !p.as_os_str().is_empty()) {
+        dirs.push(parent.to_path_buf());
+    }
+    dirs.push(crate::paths::cache_dir());
+
+    let mut last_error = None;
+    for dir in dirs {
+        if let Err(error) = fs::create_dir_all(&dir) {
+            last_error = Some(error);
+            continue;
+        }
+        let path = dir.join(&name);
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o700);
+        }
+        match options.open(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| io::Error::other("no writable staging directory")))
+}
+
 /// Writes `release`'s executable to `target`, checking its digest.
 fn download(
     release: &Release,
     target: &Path,
+    mut file: fs::File,
     progress: &mut impl FnMut(u64, u64),
 ) -> Result<(), UpdateError> {
     let mut response = ureq::get(&release.url)
@@ -177,7 +236,6 @@ fn download(
         .with_config()
         .limit(MAX_DOWNLOAD)
         .reader();
-    let mut file = fs::File::create(target)?;
     let mut hasher = Sha256::new();
     let mut buffer = vec![0; CHUNK];
     let mut received = 0;
@@ -193,15 +251,13 @@ fn download(
     }
     file.sync_all()?;
     drop(file);
-    if let Some(expected) = &release.sha256 {
-        let actual: String = hasher
-            .finalize()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-        if &actual != expected {
-            return Err(UpdateError::Checksum);
-        }
+    let actual: String = hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    if actual != release.sha256 {
+        return Err(UpdateError::Checksum);
     }
     #[cfg(unix)]
     {
@@ -209,6 +265,25 @@ fn download(
         fs::set_permissions(target, fs::Permissions::from_mode(0o755))?;
     }
     Ok(())
+}
+
+/// Whether `url` is an HTTPS download URL on an allowed GitHub release host.
+fn is_valid_download_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') || authority.contains(':') {
+        return false;
+    }
+    ALLOWED_DOWNLOAD_HOSTS
+        .iter()
+        .any(|host| authority.eq_ignore_ascii_case(host))
+}
+
+/// Whether `digest` is a 64-character hexadecimal SHA-256 digest.
+fn is_valid_sha256(digest: &str) -> bool {
+    digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// The running executable's path, without the marker Linux adds once it is replaced.
@@ -259,7 +334,7 @@ struct Asset {
 
 #[cfg(test)]
 mod tests {
-    use super::{newer, parse};
+    use super::{is_valid_download_url, is_valid_sha256, newer, parse};
 
     #[test]
     fn versions_order_by_year_month_then_count() {
@@ -276,5 +351,23 @@ mod tests {
         assert_eq!(parse("main-123"), None);
         assert_eq!(parse("26.12"), None);
         assert!(!newer("main-5043-1", "26.12.0"));
+    }
+
+    #[test]
+    fn download_urls_and_digests_are_strictly_validated() {
+        assert!(is_valid_download_url(
+            "https://github.com/PolarisPyra/Overture/releases/download/v26.12.1/overture-linux-x64"
+        ));
+        assert!(is_valid_download_url(
+            "https://objects.githubusercontent.com/github-production-release-asset/123"
+        ));
+        assert!(!is_valid_download_url("http://github.com/foo"));
+        assert!(!is_valid_download_url("https://github.com@evil.com/foo"));
+        assert!(!is_valid_download_url("https://evil.github.com/foo"));
+        assert!(!is_valid_download_url("https://github.com:8443/foo"));
+
+        assert!(is_valid_sha256(&"a".repeat(64)));
+        assert!(!is_valid_sha256(&"a".repeat(63)));
+        assert!(!is_valid_sha256(&format!("{}z", "a".repeat(63))));
     }
 }

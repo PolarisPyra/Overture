@@ -2,8 +2,7 @@
 
 // Rust guideline compliant 2026-10-09
 
-use gpui::component::theme::{Theme, ThemeMode};
-use gpui::{App, Font, FontFallbacks, Global, Hsla, Rgba, px, rgb};
+use gpui::{App, Font, FontFallbacks, Global, Hsla, rgb};
 use overture_system::{Config, Theme as Surfaces, settings::CustomTheme};
 
 /// The font every text is drawn in.
@@ -288,59 +287,8 @@ pub fn apply_config(config: &Config, dynamic_accent: Option<u32>, cx: &mut App) 
     }
 }
 
-/// Makes `palette` current, for light or dark surfaces, and repaints every window.
-fn install(palette: Palette, light: bool, cx: &mut App) {
+/// Makes `palette` current and repaints every window.
+fn install(palette: Palette, _light: bool, cx: &mut App) {
     cx.set_global(palette);
-    let mode = if light {
-        ThemeMode::Light
-    } else {
-        ThemeMode::Dark
-    };
-    Theme::update(cx, |theme| theme.mode = mode);
-    Theme::update(cx, |theme| {
-        theme.font_family = FONT.into();
-        theme.font_size = px(crate::tokens::TEXT);
-        theme.radius = px(crate::tokens::RADIUS);
-        theme.radius_lg = px(crate::tokens::RADIUS);
-        theme.window_radius = px(crate::tokens::RADIUS_WINDOW);
-        theme.shadow = true;
-        theme.focus_ring = false;
-        let colors = &mut theme.colors;
-        colors.background = palette.bg;
-        colors.foreground = palette.fg;
-        colors.muted_foreground = palette.fg2;
-        colors.border = palette.line;
-        // A faint light edge separates the dark window from a dark desktop.
-        colors.window_border = palette.fg.alpha(0.14);
-        colors.input = palette.line;
-        colors.ring = palette.accent;
-        colors.caret = palette.accent;
-        colors.selection = palette.accent.alpha(0.3);
-        colors.accent = palette.bg4;
-        colors.accent_foreground = palette.fg;
-        colors.primary = palette.accent;
-        colors.primary_hover = palette.accent.alpha(0.9);
-        colors.primary_active = palette.accent.alpha(0.8);
-        colors.primary_foreground = palette.on_accent;
-        colors.popover = palette.bg3;
-        colors.popover_foreground = palette.fg;
-        colors.secondary = palette.bg3;
-        colors.secondary_hover = palette.bg4;
-        colors.secondary_active = palette.bg4;
-        colors.secondary_foreground = palette.fg;
-        colors.muted = palette.bg3;
-        colors.list = palette.bg3;
-        colors.list_hover = palette.bg4;
-        colors.list_active = palette.accent.alpha(0.14);
-        colors.list_active_border = palette.accent;
-        colors.scrollbar = Hsla::transparent_black();
-        colors.scrollbar_thumb = palette.fg.alpha(0.18);
-        colors.scrollbar_thumb_hover = palette.fg.alpha(0.3);
-        colors.overlay = Hsla::from(Rgba {
-            r: 0.0,
-            g: 0.0,
-            b: 0.0,
-            a: 0.4,
-        });
-    });
+    cx.refresh_windows();
 }

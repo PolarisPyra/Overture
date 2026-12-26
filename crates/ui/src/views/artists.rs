@@ -7,9 +7,7 @@ use std::{cmp::Reverse, collections::HashSet, rc::Rc, sync::Arc};
 use gpui::{
     AnyElement, App, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, ScrollHandle, SharedString, StatefulInteractiveElement as _,
-    Styled as _, UniformListScrollHandle, Window,
-    component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem},
-    div, px, uniform_list,
+    Styled as _, UniformListScrollHandle, Window, div, px, uniform_list,
 };
 use overture_library::Library;
 
@@ -22,6 +20,7 @@ use crate::{
         tracklist::{Rows, Style, long_duration, songs},
     },
     covers::{Artwork, Quality, album_artwork, album_cover, preload},
+    kit::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem},
     layout::content_width,
     nav::{Route, Router},
     store::Store,

@@ -105,12 +105,14 @@ impl Disc {
         scale: f32,
         cx: &mut Context<Self>,
     ) {
+        // Quantize the baked physical diameter to 32 px rungs so resizing the
+        // window does not re-rotate and re-upload 120 copies on every pixel.
         #[expect(
             clippy::cast_possible_truncation,
             clippy::cast_sign_loss,
             reason = "a disc's diameter is a small positive number of pixels"
         )]
-        let pixels = (edge * scale).ceil().max(0.) as u32;
+        let pixels = (((edge * scale).ceil().max(1.) / 32.).ceil() as u32) * 32;
         if playing != self.playing || edge != self.edge {
             self.playing = playing;
             self.edge = edge;

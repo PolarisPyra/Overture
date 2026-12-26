@@ -4,7 +4,7 @@
 
 use std::rc::Rc;
 
-use gpui::component::menu::{PopupMenu, PopupMenuItem};
+use crate::kit::menu::{PopupMenu, PopupMenuItem};
 use gpui::{App, Context, Entity, SharedString, Window, px};
 use overture_library::{AlbumId, Library, TrackId};
 

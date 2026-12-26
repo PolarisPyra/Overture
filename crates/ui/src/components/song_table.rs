@@ -11,15 +11,11 @@
 
 use std::{cmp::Reverse, ops::Range, rc::Rc, sync::Arc, time::Duration};
 
-use gpui::component::{
-    Icon as KitIcon, Sizable as _,
-    button::{Button, ButtonVariants as _},
-    menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
-};
+use crate::kit::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui::{
     Animation, AnimationExt as _, AnyElement, App, AppContext as _, Context, DragMoveEvent,
     ElementId, Entity, FontWeight, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
-    Render, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
+    Render, Role, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
     ease_out_quint, prelude::FluentBuilder as _, px,
 };
 use overture_library::{Library, TrackId};
@@ -921,10 +917,18 @@ impl SongRows {
                     .opacity(0.0)
                     .group_hover(group.clone(), |style| style.opacity(1.0))
                     .child(
-                        Button::new("more")
-                            .ghost()
-                            .small()
-                            .icon(KitIcon::empty().path(Icon::More.path()))
+                        div()
+                            .id("more")
+                            .role(Role::Button)
+                            .aria_label("More actions")
+                            .cursor_pointer()
+                            .size(px(26.0))
+                            .rounded(px(6.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .hover(move |style| style.bg(palette.bg3))
+                            .child(icon(Icon::More, ICON_SMALL, palette.fg2))
                             .dropdown_menu({
                                 let menu = self.menu(position);
                                 move |popup, window, cx| menu(popup, window, cx)

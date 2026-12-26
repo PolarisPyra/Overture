@@ -23,7 +23,7 @@ use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -35,6 +35,10 @@ use crate::net::local_addr_for;
 const KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Upper bound on a request head; protects against garbage on the port.
 const MAX_HEAD_BYTES: usize = 16 * 1024;
+/// Maximum concurrent client connections accepted by the media server.
+const MAX_CONNECTIONS: usize = 32;
+/// Maximum concurrent ffmpeg transcoding subprocesses.
+const MAX_TRANSCODES: usize = 4;
 /// Chunk size used when streaming transcoder output.
 const STREAM_CHUNK: usize = 64 * 1024;
 /// Value of the `Server` header; DLNA renderers look for the `DLNADOC/1.50` token.
@@ -188,6 +192,64 @@ struct Shared {
     ffmpeg: PathBuf,
     stop: AtomicBool,
     counter: AtomicU64,
+    active_connections: AtomicUsize,
+    active_transcodes: AtomicUsize,
+}
+
+struct SlotGuard<'a>(&'a AtomicUsize);
+
+impl<'a> SlotGuard<'a> {
+    fn try_acquire(counter: &'a AtomicUsize, limit: usize) -> Option<Self> {
+        let mut current = counter.load(Ordering::Acquire);
+        loop {
+            if current >= limit {
+                return None;
+            }
+            match counter.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self(counter)),
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
+impl Drop for SlotGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
+struct OwnedSlotGuard(Arc<Shared>);
+
+impl OwnedSlotGuard {
+    fn try_acquire(shared: &Arc<Shared>) -> Option<Self> {
+        let mut current = shared.active_connections.load(Ordering::Acquire);
+        loop {
+            if current >= MAX_CONNECTIONS {
+                return None;
+            }
+            match shared.active_connections.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self(Arc::clone(shared))),
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
+impl Drop for OwnedSlotGuard {
+    fn drop(&mut self) {
+        self.0.active_connections.fetch_sub(1, Ordering::Release);
+    }
 }
 
 impl Shared {
@@ -220,6 +282,8 @@ impl MediaServer {
             ffmpeg: config.ffmpeg,
             stop: AtomicBool::new(false),
             counter: AtomicU64::new(0),
+            active_connections: AtomicUsize::new(0),
+            active_transcodes: AtomicUsize::new(0),
         });
         let accept_shared = Arc::clone(&shared);
         let acceptor = thread::Builder::new()
@@ -417,11 +481,16 @@ fn accept_loop(listener: &TcpListener, shared: &Arc<Shared>) {
             return;
         }
         let Ok(stream) = stream else { continue };
+        let Some(conn_guard) = OwnedSlotGuard::try_acquire(shared) else {
+            drop(stream);
+            continue;
+        };
         let shared = Arc::clone(shared);
-        // A failed spawn drops the connection; the renderer will retry.
+        // A failed spawn drops the connection and releases its slot; the renderer will retry.
         let _ = thread::Builder::new()
             .name("cast-media-conn".to_owned())
             .spawn(move || {
+                let _guard = conn_guard;
                 let _ = serve_connection(stream, &shared);
             });
     }
@@ -453,25 +522,38 @@ impl Request {
     }
 }
 
+/// Reads at most `remaining` bytes of a single line, returning `InvalidData` if exceeded.
+fn read_bounded_line(
+    reader: &mut impl BufRead,
+    line: &mut String,
+    remaining: usize,
+) -> io::Result<usize> {
+    line.clear();
+    let n = reader
+        .by_ref()
+        .take((remaining + 1) as u64)
+        .read_line(line)?;
+    if n > remaining {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "request head too large",
+        ));
+    }
+    Ok(n)
+}
+
 fn read_request(reader: &mut impl BufRead) -> io::Result<Option<Request>> {
     let mut line = String::new();
     let mut total = 0;
     // Skip stray empty lines between pipelined requests.
     loop {
-        line.clear();
-        let n = reader.read_line(&mut line)?;
+        let n = read_bounded_line(reader, &mut line, MAX_HEAD_BYTES.saturating_sub(total))?;
         if n == 0 {
             return Ok(None);
         }
         total += n;
         if !line.trim().is_empty() {
             break;
-        }
-        if total > MAX_HEAD_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "request head too large",
-            ));
         }
     }
     let mut parts = line.split_whitespace();
@@ -481,10 +563,9 @@ fn read_request(reader: &mut impl BufRead) -> io::Result<Option<Request>> {
     let http11 = version != "HTTP/1.0";
     let mut headers = Vec::new();
     loop {
-        line.clear();
-        let n = reader.read_line(&mut line)?;
+        let n = read_bounded_line(reader, &mut line, MAX_HEAD_BYTES.saturating_sub(total))?;
         total += n;
-        if n == 0 || total > MAX_HEAD_BYTES {
+        if n == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "incomplete request head",
@@ -783,6 +864,10 @@ fn stream_transcode(
         out.flush()?;
         return Ok(keep_alive);
     }
+    let Some(_transcode_slot) = SlotGuard::try_acquire(&shared.active_transcodes, MAX_TRANSCODES)
+    else {
+        return simple_response(out, "503 Service Unavailable", false);
+    };
     let mut command = Command::new(&shared.ffmpeg);
     command.args(["-nostdin", "-hide_banner", "-loglevel", "error"]);
     if let Some(start) = seek {

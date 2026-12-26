@@ -8,6 +8,7 @@ rust-version.workspace = true
 
 [dependencies]
 gpui.workspace = true
+gpui_platform.workspace = true
 overture-audio.workspace = true
 overture-cast.workspace = true
 image.workspace = true

@@ -20,10 +20,9 @@ macro_rules! icons {
 
         impl Icon {
             /// Uses the embedded Phosphor artwork in a popup menu.
-            pub(crate) fn menu_icon(self) -> gpui::component::Icon {
+            pub(crate) fn menu_icon(self) -> SharedString {
                 let outline = if self == Self::Play { Self::PlayLine } else { self };
-                gpui::component::Icon::empty()
-                    .path(format!("menu/{}", outline.path()))
+                SharedString::from(format!("menu/{}", outline.path()))
             }
 
             /// The asset path GPUI loads it from.
@@ -225,20 +224,18 @@ impl AssetSource for Assets {
             .find(|(name, _)| *name == path)
         {
             Some((_, bytes)) => Ok(Some(Cow::Borrowed(bytes))),
-            None => gpui::assets::Assets.load(path),
+            None => Ok(None),
         }
     }
 
     fn list(&self, path: &str) -> gpui::Result<Vec<SharedString>> {
-        let mut all = gpui::assets::Assets.list(path)?;
-        all.extend(
-            ICON_FILES
-                .iter()
-                .chain(KIT_ICON_FILES)
-                .map(|(name, _)| *name)
-                .filter(|name| name.starts_with(path))
-                .map(SharedString::from),
-        );
+        let mut all: Vec<SharedString> = ICON_FILES
+            .iter()
+            .chain(KIT_ICON_FILES)
+            .map(|(name, _)| *name)
+            .filter(|name| name.starts_with(path))
+            .map(SharedString::from)
+            .collect();
         all.sort();
         all.dedup();
         Ok(all)

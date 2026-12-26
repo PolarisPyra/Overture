@@ -182,12 +182,15 @@ impl Smb {
     }
 
     fn read_small(&self, relative: &str) -> Result<Vec<u8>> {
-        let mut reader = SmbReader::open(Arc::clone(&self.client), self.full_path(relative))?;
+        let reader = SmbReader::open(Arc::clone(&self.client), self.full_path(relative))?;
         if reader.len > MAX_TEXT_FILE {
             return Err(ProviderError::protocol(format!("{relative} is too large")));
         }
         let mut bytes = Vec::new();
-        reader.read_to_end(&mut bytes)?;
+        reader.take(MAX_TEXT_FILE + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_TEXT_FILE {
+            return Err(ProviderError::protocol(format!("{relative} is too large")));
+        }
         Ok(bytes)
     }
 

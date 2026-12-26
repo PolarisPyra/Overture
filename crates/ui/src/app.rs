@@ -11,10 +11,11 @@ use std::{
 
 use overture_library::Library;
 
-use gpui::base::InteractiveElementExt as _;
-use gpui::component::TitleBar;
-use gpui::component::input::{Input, InputEvent, InputState};
-use gpui::component::scroll::{Scrollbar, ScrollbarMode};
+use crate::kit::{
+    InteractiveElementExt as _, TitleBar,
+    input::{Input, InputEvent, InputState},
+    scroll::{Scrollbar, ScrollbarMode},
+};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyWindowHandle, App, AppContext as _, Context, Entity, Focusable as _, FontWeight,
@@ -130,6 +131,7 @@ pub struct AppView {
     search_frame: Option<Instant>,
     /// A left press landed on empty space in the navigation row, so moving
     /// the pointer starts a window move.
+    #[cfg(not(target_os = "windows"))]
     nav_press: bool,
     /// The first render has run, for the startup trace.
     rendered: bool,
@@ -166,6 +168,10 @@ impl AppView {
         let playlists = cx.new(|cx| PlaylistsView::new(store.clone(), router.clone(), cx));
         let lyrics = cx.new(|cx| LyricsView::new(store.clone(), router.clone(), cx));
         cx.observe_window_bounds(window, |this, window, cx| {
+            // Repaint the title bar immediately when maximize/restore or
+            // fullscreen state changes so the caption icon and corner radii
+            // stay in sync even when geometry persistence is disabled.
+            cx.notify();
             let (bounds, maximized) = match window.window_bounds() {
                 gpui::WindowBounds::Windowed(bounds) => (bounds, false),
                 gpui::WindowBounds::Maximized(bounds) => (bounds, true),
@@ -183,6 +189,10 @@ impl AppView {
                 .update(cx, |store, cx| store.remember_window(geometry, cx));
         })
         .detach();
+        // Repaint the title bar when window focus changes so Windows caption
+        // buttons update between active and inactive colors immediately.
+        cx.observe_window_activation(window, |_, _, cx| cx.notify())
+            .detach();
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search for a song"));
         let search_store = store.clone();
         cx.subscribe_in(
@@ -235,6 +245,7 @@ impl AppView {
             route: Route::Home,
             search,
             search_open: false,
+            #[cfg(not(target_os = "windows"))]
             nav_press: false,
             search_selection: None,
             search_scroll: ScrollHandle::new(),
@@ -457,7 +468,14 @@ impl AppView {
             .h(px(metrics.nav))
             .flex_none()
             .relative()
-            .bg(palette.bg)
+            .bg(palette.bg);
+        // On Windows, empty space in the navigation row uses native Win32
+        // caption hit-testing (`WindowControlArea::Drag`), while interactive
+        // children call `.occlude()` so they capture clicks instead of drags.
+        #[cfg(target_os = "windows")]
+        let bar = bar.window_control_area(gpui::WindowControlArea::Drag);
+        #[cfg(not(target_os = "windows"))]
+        let bar = bar
             // Empty space here moves the window like the title bar does;
             // the links and the search field prevent or stop the press.
             .on_mouse_down(
@@ -476,7 +494,14 @@ impl AppView {
                     }
                 }),
             )
-            .on_double_click(|_, window, _| window.zoom_window())
+            .on_double_click(|_, window, _| {
+                if cfg!(target_os = "macos") {
+                    window.titlebar_double_click();
+                } else {
+                    window.zoom_window();
+                }
+            });
+        let bar = bar
             .flex()
             .items_center()
             .gap(px(nav_gap))
@@ -487,6 +512,7 @@ impl AppView {
             .child(
                 div()
                     .h(px(control_h))
+                    .occlude()
                     .flex()
                     .flex_none()
                     .items_center()
@@ -524,6 +550,7 @@ impl AppView {
             .child(
                 div()
                     .id("search-nav")
+                    .occlude()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_double_click(|_, _, cx| cx.stop_propagation())
                     .on_mouse_down_out(cx.listener(|this, event: &MouseDownEvent, window, cx| {
@@ -685,6 +712,7 @@ impl AppView {
                 };
                 div()
                     .id("nav-settings")
+                    .occlude()
                     // Fixed size: the search field absorbs any overflow on
                     // narrow windows, so the gear must never shrink.
                     .flex_none()
@@ -707,14 +735,12 @@ impl AppView {
             })
             .children(self.search_results(window, cx).map(gpui::deferred));
         // The window buttons sit in their own title bar row above the
-        // navigation. The bar gives the buttons a pointer cursor; the
-        // empty space keeps the arrow.
+        // navigation.
         let caption = TitleBar::new()
             .h(px(CAPTION))
             .bg(palette.bg)
             // A hairline divides the window buttons from the navigation.
             .border_color(palette.line)
-            .cursor_pointer()
             .child(div().flex_1().h_full().cursor_default());
         div()
             .flex()
@@ -975,7 +1001,12 @@ impl AppView {
         }
         let right_inset = match window.window_decorations() {
             gpui::Decorations::Client { tiling } => {
-                f32::from(gpui::component::window_paddings(window).right) + f32::from(!tiling.right)
+                let border = if cfg!(target_os = "linux") {
+                    f32::from(!tiling.right)
+                } else {
+                    0.0
+                };
+                f32::from(crate::kit::window_paddings(window).right) + border
             }
             gpui::Decorations::Server => 0.0,
         };
@@ -1128,7 +1159,7 @@ impl Render for AppView {
             PageView::Library => self.pages.clone().into_any_element(),
         };
         // The surfaces follow the window's rounded corners; GPUI clips only to rectangles.
-        let radii = gpui::component::window_corner_radii(window, cx);
+        let radii = crate::kit::window_corner_radii(window, cx);
         div()
             .size_full()
             .track_focus(&self.shortcut_focus)
@@ -1140,6 +1171,7 @@ impl Render for AppView {
             .rounded_bl(radii.bottom_left)
             .rounded_br(radii.bottom_right)
             .font(theme::font())
+            .text_color(palette.fg)
             .text_size(px(metrics.text))
             .flex()
             .flex_col()
@@ -1295,7 +1327,7 @@ fn interface_weights() -> [gpui::FontWeight; 5] {
 /// pager label appearing mid-animation.
 fn prewarm_fonts(cx: &mut App) {
     let weights = interface_weights();
-    let tabular = gpui::FontFeatures(Arc::new(vec![("tnum".to_owned(), 1)]));
+    let tabular = gpui::FontFeatures::new([(gpui::FontFeatureTag::expect_valid(*b"tnum"), 1)]);
     let fonts: Vec<gpui::Font> = weights
         .into_iter()
         .flat_map(|weight| {
@@ -1382,7 +1414,7 @@ fn open_or_raise_main_window(
     };
     let store = store.clone();
     let router = router.clone();
-    let opening = gpui::open_window(options, cx, move |window, cx| {
+    let opening = crate::kit::open_window(options, cx, move |window, cx| {
         cx.new(|cx| AppView::new(store, router, window, cx))
     });
     let main_window = Rc::clone(main_window);
@@ -1480,7 +1512,7 @@ pub fn run() {
     } else {
         QuitMode::LastWindowClosed
     };
-    gpui::application()
+    gpui_platform::application()
         .with_assets(Assets)
         .with_quit_mode(quit_mode)
         .run(move |cx: &mut App| {
@@ -1488,12 +1520,12 @@ pub fn run() {
             if let Some(inbox) = launch_inbox.take() {
                 cx.set_global(inbox);
             }
-            // Register embedded fonts before `gpui::init` so its initial font
-            // probe resolves immediately without triggering a full system font scan.
+            // Register embedded fonts before `kit::init` so initial font
+            // probes resolve immediately without triggering a full system font scan.
             if let Err(error) = load_fonts(cx) {
                 eprintln!("Cannot load Overture fonts: {error}");
             }
-            gpui::init(cx);
+            crate::kit::init(cx);
             crate::startup::mark("gpui initialized");
             prewarm_fonts(cx);
             crate::startup::mark("fonts loaded");

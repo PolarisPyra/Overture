@@ -895,6 +895,71 @@ impl Seek for GrowingFile {
     }
 }
 
+/// Whether `url` is a plain `http://` or `https://` URL without control characters.
+#[must_use]
+pub(crate) fn is_http_url(url: &str) -> bool {
+    let rest = if let Some(r) = url.get(..7).filter(|s| s.eq_ignore_ascii_case("http://")) {
+        &url[r.len()..]
+    } else if let Some(r) = url.get(..8).filter(|s| s.eq_ignore_ascii_case("https://")) {
+        &url[r.len()..]
+    } else {
+        return false;
+    };
+    !rest.is_empty() && !url.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
+/// Extracts `(scheme, lowercase_host, effective_port)` from an HTTP(S) URL.
+fn url_origin(url: &str) -> Option<(&'static str, String, u16)> {
+    let (scheme, default_port, rest) = if url
+        .get(..7)
+        .is_some_and(|s| s.eq_ignore_ascii_case("http://"))
+    {
+        ("http", 80, &url[7..])
+    } else if url
+        .get(..8)
+        .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+    {
+        ("https", 443, &url[8..])
+    } else {
+        return None;
+    };
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let hostport = authority.rsplit('@').next().unwrap_or(authority);
+    let (host, port) = if let Some(stripped) = hostport.strip_prefix('[') {
+        let (addr, after) = stripped.split_once(']')?;
+        let port = match after.strip_prefix(':') {
+            Some(p) => p.parse::<u16>().ok()?,
+            None if after.is_empty() => default_port,
+            None => return None,
+        };
+        (addr, port)
+    } else if let Some((h, p)) = hostport.rsplit_once(':') {
+        (h, p.parse::<u16>().ok()?)
+    } else {
+        (hostport, default_port)
+    };
+    (!host.is_empty()).then(|| (scheme, host.to_ascii_lowercase(), port))
+}
+
+/// Whether two HTTP(S) URLs share the same scheme, host, and port.
+pub(crate) fn same_origin(a: &str, b: &str) -> bool {
+    match (url_origin(a), url_origin(b)) {
+        (Some(oa), Some(ob)) => oa == ob,
+        _ => false,
+    }
+}
+
+/// Strips credential headers (`Authorization`, `Cookie`) for cross-origin redirects.
+pub(crate) fn strip_sensitive_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .filter(|(name, _)| {
+            !name.eq_ignore_ascii_case("authorization") && !name.eq_ignore_ascii_case("cookie")
+        })
+        .cloned()
+        .collect()
+}
+
 /// Entries of a `.pls` playlist, in `FileN` order.
 #[must_use]
 pub fn parse_pls(text: &str) -> Vec<String> {
@@ -904,7 +969,7 @@ pub fn parse_pls(text: &str) -> Vec<String> {
             let (key, value) = line.trim().split_once('=')?;
             let index = key.trim().strip_prefix("File")?.parse().ok()?;
             let value = value.trim();
-            (!value.is_empty()).then(|| (index, value.to_owned()))
+            is_http_url(value).then(|| (index, value.to_owned()))
         })
         .collect();
     entries.sort_by_key(|(index, _)| *index);
@@ -918,9 +983,10 @@ pub fn parse_m3u(text: &str, base: Option<&str>) -> Vec<String> {
         .map(|line| line.trim().trim_start_matches('\u{feff}'))
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
         .map(|entry| match base {
-            Some(base) if !entry.contains("://") => join_url(base, entry),
+            Some(base) if !entry.contains("://") && !entry.contains(':') => join_url(base, entry),
             _ => entry.to_owned(),
         })
+        .filter(|url| is_http_url(url))
         .collect()
 }
 
@@ -963,8 +1029,13 @@ pub fn resolve_stream(
     url: &str,
     headers: &[(String, String)],
 ) -> Result<ResolvedStream, AudioError> {
+    if !is_http_url(url) {
+        return Err(AudioError::Open("stream URL must use http or https".into()));
+    }
     let agent = agent();
+    let origin_url = url;
     let mut url = url.to_owned();
+    let safe_headers = strip_sensitive_headers(headers);
     for _ in 0..PLAYLIST_DEPTH {
         let lower = url.to_ascii_lowercase();
         let path = lower.split(['?', '#']).next().unwrap_or(&lower);
@@ -974,7 +1045,12 @@ pub fn resolve_stream(
         if !by_name {
             return Ok(ResolvedStream { url, hls: false });
         }
-        let response = get(&agent, &url, headers, None, false).map_err(AudioError::Open)?;
+        let hop_headers = if same_origin(origin_url, &url) {
+            headers
+        } else {
+            &safe_headers
+        };
+        let response = get(&agent, &url, hop_headers, None, false).map_err(AudioError::Open)?;
         let text = response
             .into_body()
             .into_with_config()
@@ -993,6 +1069,11 @@ pub fn resolve_stream(
             .into_iter()
             .next()
             .ok_or_else(|| AudioError::Open("the playlist is empty".into()))?;
+        if !is_http_url(&url) {
+            return Err(AudioError::Open(
+                "playlist entry must use http or https".into(),
+            ));
+        }
     }
     Ok(ResolvedStream { url, hls: false })
 }
@@ -1069,6 +1150,18 @@ mod tests {
         );
         assert!(is_hls("#EXTM3U\n#EXT-X-TARGETDURATION:10\n"));
         assert!(!is_hls(m3u));
+
+        // Non-HTTP(S) schemes must never be accepted from playlists.
+        let unsafe_pls = "[playlist]\nFile1=file:///etc/passwd\nFile2=concat:/etc/shadow\nFile3=https://ok/stream\n";
+        assert_eq!(parse_pls(unsafe_pls), ["https://ok/stream"]);
+        let unsafe_m3u = "#EXTM3U\nfile:///etc/passwd\nconcat:/a|/b\n-option\nhttps://ok/a.mp3\n";
+        assert_eq!(
+            parse_m3u(unsafe_m3u, Some("https://host/list.m3u")),
+            ["https://host/-option", "https://ok/a.mp3"]
+        );
+        assert!(same_origin("https://a.example:443/x", "https://A.EXAMPLE/y"));
+        assert!(!same_origin("https://a.example/x", "http://a.example/x"));
+        assert!(!same_origin("https://a.example/x", "https://b.example/x"));
     }
 
     #[test]

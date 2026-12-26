@@ -30,6 +30,10 @@ const WORD_SCALE: f32 = 8_388_608.0;
 pub(crate) const BITS_PER_FRAME: u32 = 16;
 /// Bytes per channel read at a time.
 const READ_BYTES: usize = 4_096;
+/// Upper bound on channel count accepted from untrusted DSD headers.
+const MAX_CHANNELS: usize = 64;
+/// Upper bound on a DSF block size per channel (16 MiB).
+const MAX_DSF_BLOCK: usize = 16 * 1024 * 1024;
 
 /// Converts a 24-bit DoP word into the `f32` the ring carries.
 pub(crate) fn word_to_sample(marker: u8, first: u8, second: u8) -> f32 {
@@ -182,8 +186,11 @@ impl DsdReader {
             b"FRM8" => read_dff_header(&mut file)?,
             _ => return Err(invalid("not a DSF or DSDIFF file")),
         };
-        if header.channels == 0 || header.dsd_rate == 0 {
-            return Err(invalid("DSD file without channels or rate"));
+        if header.channels == 0
+            || header.channels > MAX_CHANNELS
+            || header.dsd_rate < BITS_PER_FRAME
+        {
+            return Err(invalid("DSD file has unsupported channels or rate"));
         }
         file.seek(SeekFrom::Start(header.data_start))?;
         Ok(Self {
@@ -218,7 +225,10 @@ impl DsdReader {
 
     /// Length of the audio.
     pub(crate) fn duration(&self) -> Duration {
-        Duration::from_secs_f64(self.bytes_per_channel as f64 * 8.0 / f64::from(self.dsd_rate))
+        Duration::try_from_secs_f64(
+            self.bytes_per_channel as f64 * 8.0 / f64::from(self.dsd_rate),
+        )
+        .unwrap_or(Duration::ZERO)
     }
 
     /// Moves to `position`, to the nearest DoP frame.
@@ -233,16 +243,20 @@ impl DsdReader {
             Layout::Dsf { block, .. } => {
                 let block = block as u64;
                 let start = bytes / block * block;
-                self.file.seek(SeekFrom::Start(
-                    self.data_start + start * self.channels as u64,
-                ))?;
+                let pos = start
+                    .checked_mul(self.channels as u64)
+                    .and_then(|off| self.data_start.checked_add(off))
+                    .ok_or_else(|| invalid("DSF seek offset overflow"))?;
+                self.file.seek(SeekFrom::Start(pos))?;
                 self.position = start;
                 bytes - start
             }
             Layout::Dff => {
-                self.file.seek(SeekFrom::Start(
-                    self.data_start + bytes * self.channels as u64,
-                ))?;
+                let pos = bytes
+                    .checked_mul(self.channels as u64)
+                    .and_then(|off| self.data_start.checked_add(off))
+                    .ok_or_else(|| invalid("DSDIFF seek offset overflow"))?;
+                self.file.seek(SeekFrom::Start(pos))?;
                 self.position = bytes;
                 0
             }
@@ -275,7 +289,10 @@ impl DsdReader {
         let channels = self.channels;
         match self.layout {
             Layout::Dsf { block, lsb_first } => {
-                self.raw.resize(block * channels, 0);
+                let total = block
+                    .checked_mul(channels)
+                    .ok_or_else(|| invalid("DSF block size overflow"))?;
+                self.raw.resize(total, 0);
                 if !read_full(&mut self.file, &mut self.raw)? {
                     return Ok(false);
                 }
@@ -289,11 +306,14 @@ impl DsdReader {
                         plane.extend_from_slice(bytes);
                     }
                 }
-                self.position += block as u64;
+                self.position = self.position.saturating_add(block as u64);
             }
             Layout::Dff => {
                 let useful = (left as usize).min(READ_BYTES) / 2 * 2;
-                self.raw.resize(useful * channels, 0);
+                let total = useful
+                    .checked_mul(channels)
+                    .ok_or_else(|| invalid("DSDIFF read size overflow"))?;
+                self.raw.resize(total, 0);
                 if !read_full(&mut self.file, &mut self.raw)? {
                     return Ok(false);
                 }
@@ -374,10 +394,21 @@ fn read_dsf_header(file: &mut (impl Read + Seek)) -> io::Result<Header> {
     let bits = read_u32_le(file)?;
     let samples = read_u64_le(file)?;
     let block = read_u32_le(file)? as usize;
-    if block == 0 {
-        return Err(invalid("DSF with an empty block size"));
+    if block == 0
+        || block > MAX_DSF_BLOCK
+        || channels == 0
+        || channels > MAX_CHANNELS
+        || block.checked_mul(channels).is_none()
+    {
+        return Err(invalid("DSF with invalid block or channel count"));
     }
-    file.seek(SeekFrom::Start(header_size + fmt_size))?;
+    let data_chunk = header_size
+        .checked_add(fmt_size)
+        .ok_or_else(|| invalid("DSF chunk offset overflow"))?;
+    let data_start = data_chunk
+        .checked_add(12)
+        .ok_or_else(|| invalid("DSF data offset overflow"))?;
+    file.seek(SeekFrom::Start(data_chunk))?;
     if &read_id(file)? != b"data" {
         return Err(invalid("DSF without a data chunk"));
     }
@@ -389,7 +420,7 @@ fn read_dsf_header(file: &mut (impl Read + Seek)) -> io::Result<Header> {
         },
         channels,
         dsd_rate,
-        data_start: header_size + fmt_size + 12,
+        data_start,
         bytes_per_channel: samples / 8,
     })
 }
@@ -401,20 +432,34 @@ fn read_dff_header(file: &mut (impl Read + Seek)) -> io::Result<Header> {
     if &read_id(file)? != b"DSD " {
         return Err(invalid("DSDIFF of an unknown form"));
     }
-    let end = 12 + form_size;
+    let end = 12u64
+        .checked_add(form_size)
+        .ok_or_else(|| invalid("DSDIFF form size overflow"))?;
     let mut channels = 0;
     let mut dsd_rate = 0;
-    let mut position = 16;
-    while position + 12 <= end {
+    let mut position = 16u64;
+    while let Some(header_end) = position.checked_add(12)
+        && header_end <= end
+    {
         file.seek(SeekFrom::Start(position))?;
         let id = read_id(file)?;
         let size = read_u64_be(file)?;
-        let body = position + 12;
+        let body = header_end;
+        let chunk_end = body
+            .checked_add(size)
+            .ok_or_else(|| invalid("DSDIFF chunk size overflow"))?;
         match &id {
             b"PROP" => {
+                if size < 4 {
+                    return Err(invalid("DSDIFF PROP chunk too small"));
+                }
                 let _sound = read_id(file)?;
-                let mut inner = body + 4;
-                while inner + 12 <= body + size {
+                let mut inner = body
+                    .checked_add(4)
+                    .ok_or_else(|| invalid("DSDIFF PROP offset overflow"))?;
+                while let Some(inner_body) = inner.checked_add(12)
+                    && inner_body <= chunk_end
+                {
                     file.seek(SeekFrom::Start(inner))?;
                     let id = read_id(file)?;
                     let inner_size = read_u64_be(file)?;
@@ -434,7 +479,14 @@ fn read_dff_header(file: &mut (impl Read + Seek)) -> io::Result<Header> {
                         }
                         _ => {}
                     }
-                    inner += 12 + inner_size + inner_size % 2;
+                    let next_inner = inner_body
+                        .checked_add(inner_size)
+                        .and_then(|pos| pos.checked_add(inner_size % 2))
+                        .ok_or_else(|| invalid("DSDIFF PROP subchunk overflow"))?;
+                    if next_inner <= inner {
+                        return Err(invalid("DSDIFF PROP subchunk did not advance"));
+                    }
+                    inner = next_inner;
                 }
             }
             b"DSD " => {
@@ -453,7 +505,13 @@ fn read_dff_header(file: &mut (impl Read + Seek)) -> io::Result<Header> {
             b"DST " => return Err(invalid("compressed (DST) DSDIFF")),
             _ => {}
         }
-        position = body + size + size % 2;
+        let next_pos = chunk_end
+            .checked_add(size % 2)
+            .ok_or_else(|| invalid("DSDIFF chunk offset overflow"))?;
+        if next_pos <= position {
+            return Err(invalid("DSDIFF chunk did not advance"));
+        }
+        position = next_pos;
     }
     Err(invalid("DSDIFF without audio"))
 }

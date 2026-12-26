@@ -389,6 +389,7 @@ fn from_ffprobe(path: &Path, options: &ScanOptions) -> Option<Track> {
             "json",
             "-show_format",
             "-show_streams",
+            "-i",
         ])
         .arg(path)
         .output()
@@ -475,7 +476,7 @@ pub(crate) fn parse_ffprobe(path: &Path, json: &str, separators: &Separators) ->
             .and_then(|date| leading_year(&date)),
         track_no: first_number(tag("track")),
         disc_no: first_number(tag("disc")),
-        duration: Duration::from_secs_f64(seconds),
+        duration: Duration::try_from_secs_f64(seconds).ok()?,
         sample_rate: integer(number(stream.get("sample_rate"))),
         bit_depth: integer(number(stream.get("bits_per_raw_sample")))
             .or_else(|| integer(number(stream.get("bits_per_sample"))))

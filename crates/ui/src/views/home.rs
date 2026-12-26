@@ -43,6 +43,38 @@ const PAGER_BUTTON: f32 = 32.0;
 /// Space between the back and forward buttons.
 const PAGER_GAP: f32 = 8.0;
 
+/// Visible card range and leading/trailing padding for a uniform-width shelf.
+fn visible_shelf_range(
+    scrolled: f32,
+    viewport_w: f32,
+    pitch: f32,
+    total: usize,
+) -> (std::ops::Range<usize>, f32, f32) {
+    if total == 0 || pitch <= 0.0 {
+        return (0..0, 0.0, 0.0);
+    }
+    const OVERSCAN: usize = 2;
+    let scrolled = scrolled.max(0.0);
+    let visible = viewport_w.max(pitch);
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "clamped to small non-negative item indices"
+    )]
+    let start = ((scrolled / pitch).floor() as usize)
+        .saturating_sub(OVERSCAN)
+        .min(total - 1);
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "clamped to small non-negative item indices"
+    )]
+    let end = ((((scrolled + visible) / pitch).ceil() as usize) + OVERSCAN)
+        .min(total)
+        .max(start + 1);
+    (start..end, start as f32 * pitch, (total - end) as f32 * pitch)
+}
+
 /// The horizontally scrolling rows of the home page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Row {
@@ -240,6 +272,41 @@ impl HomePage {
             .into_any_element()
     }
 
+    fn virtual_scroll_row(
+        &self,
+        row: Row,
+        id: &'static str,
+        left_pad: f32,
+        right_pad: f32,
+        items: Vec<gpui::AnyElement>,
+    ) -> gpui::AnyElement {
+        div()
+            .id(id)
+            .flex()
+            .track_scroll(&self.row(row).handle)
+            .overflow_x_scroll()
+            .restrict_scroll_to_axis()
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .gap(px(ROW_GAP))
+                    .pl(px(left_pad))
+                    .pr(px(right_pad))
+                    .children(items),
+            )
+            .into_any_element()
+    }
+
+    fn shelf_viewport_width(&self, row: Row, window: &Window, cx: &gpui::App) -> f32 {
+        let measured = f32::from(self.row(row).handle.bounds().size.width);
+        if measured > 1.0 {
+            measured
+        } else {
+            crate::layout::content_width(window, self.router.read(cx))
+        }
+    }
+
     fn genre_matches(&self, genre: &str) -> bool {
         self.selected_genre.as_deref().is_none_or(|selected| {
             genre
@@ -327,15 +394,21 @@ impl HomePage {
         library: &Library,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Vec<gpui::AnyElement> {
+    ) -> (f32, f32, Vec<gpui::AnyElement>) {
         let palette = palette(cx);
         let card = shelf_width(window, &self.store.read(cx).config);
         let art = card - 2.0 * SHELF_INSET;
         let fab_size = (art * 0.25).clamp(26.0, 38.0).round();
-        let fab_icon = (fab_size * 0.45).round();
+        let fab_icon = ((fab_size * 0.45) / 2.0).round() * 2.0;
         let fab_inset = (art * 0.06).clamp(5.0, 8.0).round();
-        self.shelves
-            .recent
+        let pitch = card + ROW_GAP;
+        let (range, left_pad, right_pad) = visible_shelf_range(
+            self.row(Row::Recent).scrolled(),
+            self.shelf_viewport_width(Row::Recent, window, cx),
+            pitch,
+            self.shelves.recent.len(),
+        );
+        let items = self.shelves.recent[range]
             .iter()
             .copied()
             .map(|index| {
@@ -416,7 +489,8 @@ impl HomePage {
                     )
                     .into_any_element()
             })
-            .collect()
+            .collect();
+        (left_pad, right_pad, items)
     }
 
     fn popular_shelf(
@@ -424,15 +498,21 @@ impl HomePage {
         library: &Library,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Vec<gpui::AnyElement> {
+    ) -> (f32, f32, Vec<gpui::AnyElement>) {
         let palette = palette(cx);
         let card = shelf_width(window, &self.store.read(cx).config);
         let art = card - 2.0 * SHELF_INSET;
         let fab_size = (art * 0.25).clamp(26.0, 38.0).round();
-        let fab_icon = (fab_size * 0.45).round();
+        let fab_icon = ((fab_size * 0.45) / 2.0).round() * 2.0;
         let fab_inset = (art * 0.06).clamp(5.0, 8.0).round();
-        self.shelves
-            .popular
+        let pitch = card + ROW_GAP;
+        let (range, left_pad, right_pad) = visible_shelf_range(
+            self.row(Row::Popular).scrolled(),
+            self.shelf_viewport_width(Row::Popular, window, cx),
+            pitch,
+            self.shelves.popular.len(),
+        );
+        let items = self.shelves.popular[range]
             .iter()
             .copied()
             .map(|index| {
@@ -511,7 +591,8 @@ impl HomePage {
                     )
                     .into_any_element()
             })
-            .collect()
+            .collect();
+        (left_pad, right_pad, items)
     }
 }
 
@@ -635,11 +716,23 @@ impl Render for HomePage {
                     .into_any_element()
             })
             .collect::<Vec<_>>();
-        let popular = self.popular_shelf(&library, window, cx);
-        let recent = self.album_shelf(&library, window, cx);
+        let (popular_left, popular_right, popular) = self.popular_shelf(&library, window, cx);
+        let (recent_left, recent_right, recent) = self.album_shelf(&library, window, cx);
         let categories = self.scroll_row(Row::Categories, "categories-scroll", genre_buttons);
-        let popular = self.scroll_row(Row::Popular, "popular-songs-scroll", popular);
-        let recent = self.scroll_row(Row::Recent, "recently-added-scroll", recent);
+        let popular = self.virtual_scroll_row(
+            Row::Popular,
+            "popular-songs-scroll",
+            popular_left,
+            popular_right,
+            popular,
+        );
+        let recent = self.virtual_scroll_row(
+            Row::Recent,
+            "recently-added-scroll",
+            recent_left,
+            recent_right,
+            recent,
+        );
         // A row title with the row's back and forward buttons at its right end.
         let heading = |title: &'static str, pager: Option<gpui::AnyElement>| {
             div()
@@ -735,5 +828,19 @@ mod tests {
     fn rows_of_mixed_widths_page_by_most_of_the_view() {
         assert_eq!(page_target(0.0, 800.0, 2000.0, true, None), 600.0);
         assert_eq!(page_target(100.0, 800.0, 2000.0, false, None), 0.0);
+    }
+
+    #[test]
+    fn virtual_shelf_preserves_total_track_width() {
+        let card = 148.0;
+        let total = 36;
+        let expected = total as f32 * card + (total - 1) as f32 * ROW_GAP;
+        for scrolled in [0.0, 320.0, 1800.0, 5000.0] {
+            let (range, left, right) = visible_shelf_range(scrolled, 1000.0, PITCH, total);
+            assert!(!range.is_empty());
+            let count = range.len();
+            let width = left + count as f32 * card + (count - 1) as f32 * ROW_GAP + right;
+            assert!((width - expected).abs() < 0.01, "at scroll {scrolled}");
+        }
     }
 }

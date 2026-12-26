@@ -11,14 +11,10 @@ use std::{
     time::Duration,
 };
 
-use gpui::component::{
-    Icon as KitIcon, Sizable as _,
-    button::{Button, ButtonVariants as _},
-    menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu},
-};
+use crate::kit::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu};
 use gpui::{
     AnyElement, App, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
+    Role, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
     prelude::FluentBuilder as _, px, relative,
 };
 use overture_library::{Library, TrackId};
@@ -38,7 +34,7 @@ use crate::{
 
 /// Keeps duration digits the same width, so adjacent times share a clean edge.
 pub(crate) static TABULAR_NUMBERS: LazyLock<gpui::FontFeatures> =
-    LazyLock::new(|| gpui::FontFeatures(Arc::new(vec![("tnum".to_owned(), 1)])));
+    LazyLock::new(|| gpui::FontFeatures::new([(gpui::FontFeatureTag::expect_valid(*b"tnum"), 1)]));
 
 /// Which columns a row shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -266,10 +262,18 @@ impl Rows {
                     .opacity(0.0)
                     .group_hover(group, |style| style.opacity(1.0))
                     .child(
-                        Button::new("more")
-                            .ghost()
-                            .small()
-                            .icon(KitIcon::empty().path(Icon::More.path()))
+                        div()
+                            .id("more")
+                            .role(Role::Button)
+                            .aria_label("More actions")
+                            .cursor_pointer()
+                            .size(px(26.0))
+                            .rounded(px(6.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .hover(move |style| style.bg(palette.bg3))
+                            .child(icon(Icon::More, ICON_SMALL, palette.fg2))
                             .dropdown_menu({
                                 let menu = self.menu(&library, index);
                                 move |popup, window, cx| menu(popup, window, cx)

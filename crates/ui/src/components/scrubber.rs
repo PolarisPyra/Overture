@@ -21,7 +21,7 @@ use gpui::{
 
 /// Keeps elapsed and remaining digits from shifting as playback advances.
 static TABULAR_NUMBERS: LazyLock<gpui::FontFeatures> =
-    LazyLock::new(|| gpui::FontFeatures(std::sync::Arc::new(vec![("tnum".to_owned(), 1)])));
+    LazyLock::new(|| gpui::FontFeatures::new([(gpui::FontFeatureTag::expect_valid(*b"tnum"), 1)]));
 
 use crate::{
     components::{

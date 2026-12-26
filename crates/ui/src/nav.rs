@@ -4,8 +4,10 @@
 
 use std::{collections::HashMap, sync::Arc};
 
-use gpui::{Bounds, Context, Pixels, Point, Size, component::scroll::ScrollbarHandle};
+use gpui::{Bounds, Context, Pixels, Point, Size};
 use std::{cell::RefCell, rc::Rc};
+
+use crate::kit::scroll::ScrollbarHandle;
 
 /// Shared by the shell and the active page. The shell renders after the page
 /// and reads its current scroll target, including changes within a route.

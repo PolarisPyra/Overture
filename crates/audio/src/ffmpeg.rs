@@ -73,12 +73,15 @@ impl Ffmpeg {
         input: &str,
         headers: &[(String, String)],
     ) -> Result<Probe, AudioError> {
+        let whitelist = protocol_whitelist_args(input);
         if let Some(ffprobe) = &self.ffprobe {
             let output = Command::new(ffprobe)
+                .args(whitelist)
                 .args(header_args(headers))
                 .args(["-v", "error", "-select_streams", "a:0", "-show_entries"])
                 .arg("stream=codec_name,sample_rate,channels,bits_per_raw_sample,bits_per_sample:format=duration")
                 .args(["-of", "default=noprint_wrappers=1"])
+                .arg("-i")
                 .arg(input)
                 .stdin(Stdio::null())
                 .output()
@@ -89,6 +92,7 @@ impl Ffmpeg {
         }
         let output = Command::new(&self.ffmpeg)
             .args(["-hide_banner", "-nostdin"])
+            .args(whitelist)
             .args(header_args(headers))
             .arg("-i")
             .arg(input)
@@ -270,6 +274,7 @@ fn spawn(
 ) -> Result<(Child, ChildStdout), AudioError> {
     let mut command = Command::new(&config.ffmpeg);
     command.args(["-nostdin", "-hide_banner", "-v", "error"]);
+    command.args(protocol_whitelist_args(input));
     command.args(header_args(headers));
     if !start.is_zero() {
         command
@@ -306,16 +311,31 @@ fn spawn(
     Ok((child, stdout))
 }
 
+/// Restricts remote URL inputs to network protocols so playlists/HLS cannot read local files.
+fn protocol_whitelist_args(input: &str) -> &'static [&'static str] {
+    if crate::http::is_http_url(input) {
+        &["-protocol_whitelist", "http,https,tcp,tls,crypto"]
+    } else {
+        &[]
+    }
+}
+
 /// The `-headers` option carrying `headers` to an HTTP input, if any.
 fn header_args(headers: &[(String, String)]) -> Vec<String> {
-    if headers.is_empty() {
-        return Vec::new();
-    }
     let joined: String = headers
         .iter()
+        .filter(|(name, value)| {
+            !name.is_empty()
+                && !name.contains(['\r', '\n', '\0', ':'])
+                && !value.contains(['\r', '\n', '\0'])
+        })
         .map(|(name, value)| format!("{name}: {value}\r\n"))
         .collect();
-    vec!["-headers".to_owned(), joined]
+    if joined.is_empty() {
+        Vec::new()
+    } else {
+        vec!["-headers".to_owned(), joined]
+    }
 }
 
 fn find_on_path(name: &str) -> Option<PathBuf> {
@@ -415,7 +435,7 @@ pub(crate) fn parse_ffprobe(text: &str) -> Option<Probe> {
                     .parse::<f64>()
                     .ok()
                     .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
-                    .map(Duration::from_secs_f64);
+                    .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok());
             }
             _ => {}
         }
@@ -444,9 +464,7 @@ pub(crate) fn parse_ffmpeg_info(text: &str) -> Option<Probe> {
         let hours: f64 = parts.next()?.parse().ok()?;
         let minutes: f64 = parts.next()?.parse().ok()?;
         let seconds: f64 = parts.next()?.parse().ok()?;
-        Some(Duration::from_secs_f64(
-            hours * 3600.0 + minutes * 60.0 + seconds,
-        ))
+        Duration::try_from_secs_f64(hours * 3600.0 + minutes * 60.0 + seconds).ok()
     });
     let stream = text.lines().find_map(|line| {
         let line = line.trim();

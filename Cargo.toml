@@ -30,9 +30,11 @@ overture-providers = { path = "crates/providers" }
 overture-cast = { path = "crates/cast" }
 overture-online = { path = "crates/online" }
 
-# GPUI through Longbridge's gpui-kit from crates.io, as Patchwork uses it: GPUI itself
-# (`gpui-pre`) plus its base and component layers. `use gpui::...` resolves to gpui-kit.
-gpui = { package = "gpui-kit", version = "1.0" }
+# GPUI directly from Zed's `zed-industries/gpui` repo, pinned until a crates.io release after
+# 0.3.0 ships the upstream Windows title bar fixes (`gpui_platform_windows` #349, #481, #483,
+# #601, #603, #607 and `reuse_paint` window_control_hitboxes).
+gpui = { git = "https://github.com/zed-industries/gpui", rev = "ae352876787d0f3ec39592b7ba8fc6186eb4700e" }
+gpui_platform = { git = "https://github.com/zed-industries/gpui", rev = "ae352876787d0f3ec39592b7ba8fc6186eb4700e", default-features = false, features = ["font-kit", "wayland", "runtime_shaders", "x11"] }
 # Decoding only; samples reach the device through cpal.
 symphonia = { version = "0.5.5", default-features = false }
 cpal = { version = "0.18", default-features = false }
@@ -121,12 +123,9 @@ codegen-units = 1
 panic = "abort"
 strip = "symbols"
 
-# Local patches to gpui_renderer_wgpu for instant startup:
-# 1. Defer system fontdb scan off the startup critical path.
-# 2. Try Vulkan before probing EGL/OpenGL drivers.
-# 3. Persist Vulkan pipeline cache across launches.
-[patch.crates-io]
+# Local patches to gpui_renderer_wgpu for instant startup and low tray memory:
+# 1. Defer system fontdb scan off the startup critical path and load one face per fallback family.
+# 2. Persist Vulkan pipeline cache across launches.
+# 3. Release the shared GPU context when the last window closes to the tray.
+[patch."https://github.com/zed-industries/gpui"]
 gpui_renderer_wgpu = { path = "patches/gpui_renderer_wgpu" }
-
-# Responsive popup menu rows and selection highlights.
-gpui-component = { path = "patches/gpui-component" }

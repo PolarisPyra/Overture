@@ -14,7 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use gpui::component::menu::ContextMenuExt as _;
+use crate::kit::menu::ContextMenuExt as _;
 use gpui::{
     AnyElement, Context, Entity, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
     MouseDownEvent, ParentElement as _, Pixels, Point, Render, ScrollDelta, ScrollEvent,
@@ -874,7 +874,7 @@ impl Render for Coverflow {
             let play_tracks: Arc<[usize]> = library.albums[index].tracks.clone().into();
             let play_store = self.store.clone();
             let play_edge = (geometry.size * 0.15).clamp(28.0, 40.0).round();
-            let play_icon = (play_edge * 0.44).round();
+            let play_icon = ((play_edge * 0.44) / 2.0).round() * 2.0;
             let play_inset = (geometry.size * 0.045).clamp(7.0, 12.0).round();
             let cover_element = div()
                 .id(("cover", index))

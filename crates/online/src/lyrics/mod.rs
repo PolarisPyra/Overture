@@ -115,7 +115,7 @@ impl LyricsResult {
             album: non_empty("albumName"),
             duration: float(value.get("duration"))
                 .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
-                .map(Duration::from_secs_f64),
+                .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok()),
             instrumental: flag(value.get("instrumental")),
             plain: non_empty("plainLyrics"),
             synced: non_empty("syncedLyrics"),

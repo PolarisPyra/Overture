@@ -6,14 +6,9 @@ use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use gpui::{
     AnyElement, App, Context, Div, ElementId, Entity, FontWeight, InteractiveElement as _,
-    IntoElement, ParentElement as _, ScrollHandle, SharedString, Stateful,
-    StatefulInteractiveElement as _, Styled as _, UniformListScrollHandle, Window,
-    component::{
-        button::{Button, ButtonCustomVariant, ButtonVariants as _},
-        menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
-        scroll::{Scrollbar, ScrollbarMode},
-    },
-    div, px, uniform_list,
+    IntoElement, ParentElement as _, Role, ScrollHandle, SharedString, Stateful,
+    StatefulInteractiveElement as _, Styled as _, UniformListScrollHandle, Window, div, px,
+    uniform_list,
 };
 use overture_library::{AlbumId, Library, TrackId};
 
@@ -25,6 +20,10 @@ use crate::{
         menus::album_menu,
     },
     covers::{Quality, album_artwork, preload},
+    kit::{
+        menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
+        scroll::{Scrollbar, ScrollbarMode},
+    },
     nav::{Route, Router},
     store::Store,
     theme::{Palette, palette},
@@ -433,25 +432,26 @@ pub fn compact_hero(
     hero_layout(art, hero, lines, actions, palette, true)
 }
 
-/// Shared custom button hover/active styling matching the app's pill controls.
-#[must_use]
-pub fn surface_button_variant(palette: &Palette, cx: &mut App) -> ButtonCustomVariant {
-    ButtonCustomVariant::new(cx)
-        .foreground(palette.fg)
-        .hover(palette.bg4)
-        .active(palette.bg4)
-}
-
 /// Round overflow (`…`) dropdown button placed beside hero actions.
 pub fn more_menu_button(
     id: impl Into<ElementId>,
     palette: &Palette,
-    cx: &mut App,
+    _cx: &mut App,
     build: impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static,
 ) -> impl IntoElement {
-    Button::new(id)
-        .custom(surface_button_variant(palette, cx))
+    let hover_bg = palette.bg4;
+    div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label("More actions")
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .justify_center()
         .bg(palette.bg3)
+        .text_color(palette.fg)
+        .hover(move |style| style.bg(hover_bg))
+        .active(move |style| style.bg(hover_bg))
         .border_1()
         .border_color(palette.line)
         .size(px(ACTION))
@@ -661,15 +661,20 @@ pub fn sort_dropdown<T: Copy + PartialEq + 'static, U: Fn(T, &mut App) + Clone +
     options: &'static [(&'static str, T)],
     on_select: U,
     palette: &Palette,
-    cx: &mut App,
+    _cx: &mut App,
 ) -> impl IntoElement + use<T, U> {
     let label = options
         .iter()
         .find(|(_, option)| *option == current)
         .map_or("", |(label, _)| *label);
-    Button::new(id)
-        .custom(surface_button_variant(palette, cx))
+    let hover_bg = palette.bg4;
+    div()
+        .id(id)
+        .role(Role::Button)
         .bg(palette.bg3)
+        .text_color(palette.fg)
+        .hover(move |style| style.bg(hover_bg))
+        .active(move |style| style.bg(hover_bg))
         .h(px(34.0))
         .p_0()
         .rounded(px(RADIUS_ROW))
@@ -1070,7 +1075,7 @@ pub fn collection_card(card: CollectionCard, palette: &Palette) -> Stateful<Div>
     let fab = on_play.map(|on_play| {
         let accent_hover = palette.accent.alpha(0.85);
         let fab_size = (edge * 0.34).clamp(28.0, ACTION).round();
-        let fab_icon = (fab_size * (ICON / ACTION)).round();
+        let fab_icon = ((fab_size * (ICON / ACTION)) / 2.0).round() * 2.0;
         let fab_inset = (edge * 0.06).clamp(5.0, COLLECTION_FAB_INSET).round();
         div()
             .id("play")

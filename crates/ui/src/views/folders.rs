@@ -10,9 +10,7 @@ use std::{
 use gpui::{
     AnyElement, App, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, ScrollHandle, SharedString, StatefulInteractiveElement as _,
-    Styled as _, UniformListScrollHandle, Window,
-    component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem},
-    div, px, uniform_list,
+    Styled as _, UniformListScrollHandle, Window, div, px, uniform_list,
 };
 use overture_library::{
     Library,
@@ -21,6 +19,7 @@ use overture_library::{
 
 use crate::{
     assets::{Icon, icon},
+    kit::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem},
     components::{
         artwork::cover_with,
         controls::{WEIGHT_HEADING, h2},
